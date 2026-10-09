@@ -1006,6 +1006,31 @@
 
 ---
 
+## D50 · S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段，抢占订阅到期前的额度
+
+- **日期：** 2026-10-10
+- **决策：**
+  1. **只用一个教师 `claude-opus-4-6-thinking`**（key2 分组），生成 **200 条** = RP 160（20 场景 × 8 变体）+ **记忆读写 40**（10 种子 × 2 问法 × 2 温度）；**200/200 `stop`，200/200 清洗通过**。
+  2. **思考段单独落 sidecar，不进 `messages`**：`reasoning_content` 写 `batch200-claude-reasoning.jsonl`，训练入口读 `messages` —— **采了但不会误训**。这是"订阅到期前先把数据采下来"的落点（将来想训思考不用回头求 Claude）。
+  3. **`mem` 成为独立清洗类别**（`source` 之外的第三类），比 `state` 多两条硬判据：`mem_hallucinated`（记错）、`mem_verbatim_recall`（把"记得"说出来 → D45 反 AI 味）。`mem_answer_missing` 定为**软警告**，因为词面匹配不是真判据。
+  4. **清洗判据以种子定义为单一来源**（`src/s5_gen_claude.py` 的 `MEM_SEEDS`），不读样本里冻的那份 —— 否则判据改好了也回不去旧 jsonl（要重花 Claude 额度）。
+  5. **`high effort` 没生效，记为负结果**。要 high effort 得另找网关的独立 id。
+- **理由（实测）：**
+  - **key1 / key2 是两组不同的东西**（已核查）：key1 的 `reasoning_content` **永远是空字符串**（非流式、流式都试过），key2 有内容（中位 203 字，最长 726 字）。key1 的 Claude 会话中途**全部 503**；key2 的 `claude-opus-4-8` 3/3 稳定。**换分组就拿到了思考段，不用去问网关。**
+  - **「high effort」四组对照**：`reasoning_len` 分别 **250 / 233 / 242**（A 基线 / B `reasoning_effort` / C `budget_tokens`），差 < 7% 在噪声内；D 组合直接 503。`claude-opus-4-6-thinking-high` / `-max` / 裸 id 全部 `model_not_found`。
+  - **首轮清洗 84.5%，逐条读原文后确认 31 条全是判据假阳性，没有一条要重跑**：`one-eighty` vs `one eighty`（连字符）、`twenty-four hundred` vs `two thousand four hundred`（数词写法）、`She did not know` vs 判据 `does not`（时态）、`dockmaster's leaking warehouse made it," she said`（**所有格**被当成角色越界）、`"I can't—"`（**台词被打断**被当成拒答）、22 词的 `"Inner pocket," she said`（**动作型回答**被当成太短）。修完 **84.5% → 100%**。
+  - **模板句：Claude 密度约是 Gemini 的一半**（每 100 条 36.9 vs 73.3），但**换了自己的套话** —— `jaw tightened` 从 3.3 涨到 23.1，`knuckles white` 从 26.7 降到 2.5。**不能说"Claude 更不像 AI"，只能说两个教师套路不同** → 反模板清洗必须按教师分别调阈值。
+  - **RP 词数中位 253.5**（Gemini 50 条批次 183.5，长 38%）。最长 311 词，**进训练入口前必须实测显存**（D49 的 636-token 工具样本峰值已达 6.29 GiB）。
+- **状态：** 已定（**Claude 200 条管线通过**；尚未进训练入口实跑、尚未做 A/B）
+- **边界（不要当成已解决）：**
+  1. 用的是 **Opus 4.6 不是 D24 写的 Opus 5** —— 网关没有 Opus 5（`antigravity/claude-opus-5-5-high` 503 `auth_unavailable`）。**这是一次降级。**
+  2. **没做 A/B**：D24 `docs/08-data.md:699`「Claude 的文笔优势能传递到 4B 学生」**本轮没验**。
+  3. **`mem` 历史只有 6 轮**，远不足以测 D24 关心的长上下文不遗忘（真正 20-40 轮的长线样本还没造）。
+  4. **`mem_hallucinated` / `mem_verbatim_recall` 本轮命中 0** —— 可能是模型确实干净，也可能是判据不够敏感，**分不出来**。
+- **关联：** [reports/s5-claude-batch200.md](../reports/s5-claude-batch200.md)；新增 `src/s5_gen_claude.py`；改 `src/s5_clean_batch.py`（`mem` 类别、数字归一、角色边界正则、拒答正则）；承接 D24 / D45 / D49
+
+---
+
 ## 决策状态汇总
 
 > 正文按**追加顺序**排列（D38–D41 的编号与出现位置不一致是正常的 —— 本文件只追加，不改历史条目）。
@@ -1061,3 +1086,4 @@
 | D47 | S5 API 教师 smoke test：Gemini 网关可用，5 条英文 RP 样本落盘 | 已定（**S5 数据管线 smoke test**） |
 | D48 | S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训 | 已定（**D46 第 1 步完成**） |
 | D49 | S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口 | 已定（**下一步 500-1000 条**） |
+| D50 | S5 Claude 200 条蒸馏通过：key2 分组拿到思考段，`mem` 成独立判据类别 | 已定（**尚未进训练入口实跑 / 尚未 A/B**） |

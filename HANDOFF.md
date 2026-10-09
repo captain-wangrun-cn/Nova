@@ -1,7 +1,7 @@
 # HANDOFF.md · 交接与执行顺序
 
 > 面向**新会话的 agent**。先读 [AGENTS.md](AGENTS.md)（规则 + 环境事实），再看本文件（做什么、按什么顺序）。
-> 更新于 **2026-09-23**。
+> 更新于 **2026-10-10**。
 
 ---
 
@@ -10,12 +10,12 @@
 | 项 | 状态 |
 |------|------|
 | 设计文档 | ✅ **16 份，3359 行**（`docs/01` ~ `docs/16`） |
-| 决策 | ✅ **49 条（D01–D49）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口：维持 Qwen3-VL-4B；角色越界与 AI 味记入 S5 蒸馏目标）**、**D46（训练平台分阶段：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**D47（S5 API 教师 smoke test：Gemini 网关可用，5 条英文 RP 样本落盘）**、**D48（S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训）**、**D49（S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口）** |
+| 决策 | ✅ **50 条（D01–D50）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**、**S5 Claude 200 条蒸馏已过（D50：key2 分组拿到思考段，`mem` 成独立判据类别）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口：维持 Qwen3-VL-4B；角色越界与 AI 味记入 S5 蒸馏目标）**、**D46（训练平台分阶段：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**D47（S5 API 教师 smoke test：Gemini 网关可用，5 条英文 RP 样本落盘）**、**D48（S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训）**、**D49（S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口）**、**D50（S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段，`mem` 成独立判据类别）** |
 | 教师选型 | ✅ **已冻结（v4 七层，D24）**，S5 直接执行，不要重新调研 |
 | 代码 | ✅ **S0-S4 全部完成 + 速度路径 ①/② + 第五轮 E1–E6 + P0 解码分桶 + 第六轮 ①/①.5/② int8 融合核与流式 cache + 记忆预取加载**：**`src/nova/`**（双通路骨架 + 静态 KV cache + CUDA Graph 解码（**分桶：`BUCKETS`/`for_length`/`grow`**）+ 4-bit lm_head + L0 记忆 `memory.py`（**`load_prefetched` 走数据区偏移**）+ KV 量化 `kvquant.py`（int4 / int8 / fp8）+ 主机内存预取 `prefetch.py`（**`offset`/`length`/`stream_into`**）+ **int8 融合解码注意力核 + 流式 cache `kvattn.py`**）、**`src/chat.py`（交互 CLI，`--paths 1/2`）**、**`src/s4_memory_demo.py`**、`tests/`（**125 passed**）、`src/bench_nova.py`、`src/bench_graph.py`、`src/bench_memory.py`、`src/diagnostics/`（速度归因 + 记忆诊断 + KV 量化诊断 + 重捕/分桶诊断 + 路由 / 滑窗 / 分层探针 + 融合核基准 / 真数据 ULP 复核 + **端到端 int8 解码基准 / 显存标量探针 / 记忆加载基准 / safetensors 布局探针**） |
 | 环境 | ✅ torch 2.6.0+cu124 + 权重 **8.89 GB 已缓存**（`.hf-cache`）；基线 4-bit 峰值 **2.79 GiB**；**Nova 单通路图解码 14.0 ms/token（71.3 tok/s，3.28 GiB）/ 双通路 22.7 ms/token（44.0 tok/s，4.83 GiB）**（均为**短上下文**数字） |
 | 代码托管 | ✅ **<https://github.com/captain-wangrun-cn/Nova>**（**public**，默认分支 `main`）。提交规范见 [AGENTS.md](AGENTS.md) 第六节 |
-| 下一步 | **第五轮已全部结案**：E1 ❌不 adopt · E2 ❌不 adopt · E3 ✅改选 int8 · E4 ✅int8 可写核/int4 结案 · E5 ✅尺子升级 · E6 ✅预取落地 · P0 ✅解码分桶。**第六轮 ① / ①.5 / ② 已结**（融合核 → 流式 cache 接进解码路径 → 记忆段接预取，D42/D43/D44），**D19 与 S5 就绪评估已落盘**（[reports/d19-base-model-and-s5.md](reports/d19-base-model-and-s5.md)），**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**API 教师 smoke test 已过（D47：5 条英文 RP 样本可用）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**。**接下来**：①**S5 500-1000 条数据管线**（按 D24 教师路由 + 工具参数级校验 + 更强反模板清洗 + 评估回路）②int8 路径的 8K 端到端数字 + 真数据复核 ③整条记忆链路的端到端延迟 |
+| 下一步 | **第五轮已全部结案**：E1 ❌不 adopt · E2 ❌不 adopt · E3 ✅改选 int8 · E4 ✅int8 可写核/int4 结案 · E5 ✅尺子升级 · E6 ✅预取落地 · P0 ✅解码分桶。**第六轮 ① / ①.5 / ② 已结**（融合核 → 流式 cache 接进解码路径 → 记忆段接预取，D42/D43/D44），**D19 与 S5 就绪评估已落盘**（[reports/d19-base-model-and-s5.md](reports/d19-base-model-and-s5.md)），**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**API 教师 smoke test 已过（D47：5 条英文 RP 样本可用）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**。**接下来**：①~~S5 500-1000 条数据管线~~ → **已部分完成**：Claude 侧 200 条（D50）已落盘，**Gemini/其他教师那部分还没放量**；缺的是**长历史样本**（`mem` 现在只有 6 轮）与 **A/B 对照**（量蒸馏鸿沟）②int8 路径的 8K 端到端数字 + 真数据复核 ③整条记忆链路的端到端延迟 |
 
 **一句话：设计做完了，现在要开始证明"双通路 + 内部记忆"在 8GB 显存上真的能跑。**
 
@@ -723,3 +723,31 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 > 已知问题：工具参数语义未校验（`s5b-tool-02` 日期自造）。
 > 报告 [reports/s5-batch50.md](reports/s5-batch50.md)。
 > **下一步：S5 500-1000 条数据管线**（D24 教师路由 + 工具参数级校验 + 更强反模板清洗 + 评估回路）。
+
+---
+
+> **进度（2026-10-10 会话 · S5 Claude 200 条蒸馏 D50）：** 用户 Claude 订阅即将到期，
+> 改为**优先抢采只有 Claude 能干的部分**。**换 key2 分组（`H:\Nova\.secrets\<local-secret-key>`）后
+> `reasoning_content` 有内容了** —— key1 那组**永远是空字符串**（非流式、流式都试过），
+> key1 的 Claude 会话中途全部 503；key2 的 `claude-opus-4-8` 3/3 稳定。
+> 只用一个教师 **`claude-opus-4-6-thinking`**，生成 **200 条** = RP 160（20 场景 × 8 变体，
+> 前 10 场景沿用 50 条批次原话以便对比）+ **记忆读写 40**（10 种子 × 2 问法 × 2 温度，
+> D24 `docs/08-data.md:436` 里 Claude 的第一顺位）。**200/200 `stop`、200/200 清洗通过**，
+> 105,469 token，1530 s（3 并发，0 失败）。思考段 **200/200 单独落 sidecar**
+> （`batch200-claude-reasoning.jsonl`），**不进 `messages`** —— 采了但不会误训。
+> **「high effort」没生效**（已核查负结果）：`reasoning_effort` / `budget_tokens` 三档
+> `reasoning_len` 分别 250/233/242，差 <7% 在噪声内；`-high`/`-max` 独立 id 全部 `model_not_found`。
+> **首轮清洗 84.5%，逐条读原文后确认 31 条全是判据假阳性，没有一条要重跑**（`one-eighty` vs
+> `one eighty`、`twenty-four hundred` vs `two thousand four hundred`、所有格被当成角色越界、
+> `"I can't—"` 被打断的台词被当成拒答、22 词的动作用回答被当成太短）→ 修完 **100%**。
+> **模板句：Claude 密度约是 Gemini 一半（每 100 条 36.9 vs 73.3），但换了自己的套话**
+> （`jaw tightened` 3.3→23.1、`knuckles white` 26.7→2.5）→ 反模板必须按教师分调。
+> **训练入口已实跑**：前 3 步 loss 2.6849→2.2902，step 中位 **1.03 s**，`clocks.sm 2475 MHz`，
+> 峰值 5.70 GiB / reserved 5.88 GiB；**最坏样本 seq 502 也能训**（峰值 5.88 GiB < D17 的 7 GB）。
+> **踩坑记进 AGENTS.md 规矩 4**：首次跑出 56.7 s/步，是我同时开了两个 `pytest` 在抢 GPU；
+> GPU 空载重跑是 **1.66 s**，**差 50 倍，而两次 `clocks.sm` 都是 2475-2490 MHz，频率上看不出来** ——
+> 计时前必须查 `nvidia-smi` 的 `utilization.gpu` 与 `--query-compute-apps`。
+> 报告 [reports/s5-claude-batch200.md](reports/s5-claude-batch200.md)（D50）；`pytest tests -q` → **126 passed**。
+> **下一步：** ①补长历史样本（`mem` 的 6 轮 → 20-40 轮才够测长线记忆）②A/B 对照量蒸馏鸿沟
+> （D24 `docs/08-data.md:699`）③反模板阈值按教师分调 ④`mem` 真判据换成 LLM 裁判
+> ⑤问网关 `high effort` 的真实开关。

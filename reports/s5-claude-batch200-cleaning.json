@@ -1,0 +1,31 @@
+{
+  "created": "2026-10-09T16:07:56.682868+00:00",
+  "raw": "data\\s5-samples\\batch200-claude-raw.jsonl",
+  "total": 200,
+  "clean": 200,
+  "pass_rate": 1.0,
+  "by_category": {
+    "rp": {
+      "total": 160,
+      "clean": 160
+    },
+    "mem": {
+      "total": 40,
+      "clean": 40
+    }
+  },
+  "finish_reason": {
+    "stop": 200
+  },
+  "flag_counts": {
+    "template_heavy": 1,
+    "mem_answer_missing": 4
+  },
+  "word_count": {
+    "min": 22,
+    "median": 249.0,
+    "max": 311
+  },
+  "total_tokens": 105469,
+  "failures": []
+}
