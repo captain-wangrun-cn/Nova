@@ -1,0 +1,26 @@
+{
+  "created": "2026-10-11T05:12:21.153970+00:00",
+  "raw": "data\\s5-samples\\batch3-claude-raw.jsonl",
+  "total": 17,
+  "clean": 17,
+  "pass_rate": 1.0,
+  "by_category": {
+    "mem": {
+      "total": 17,
+      "clean": 17
+    }
+  },
+  "finish_reason": {
+    "stop": 17
+  },
+  "flag_counts": {
+    "mem_answer_missing": 1
+  },
+  "word_count": {
+    "min": 9,
+    "median": 26,
+    "max": 61
+  },
+  "total_tokens": 9524,
+  "failures": []
+}

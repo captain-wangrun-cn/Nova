@@ -774,3 +774,43 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 > **下一步：** ①**放大** —— mem 种子 10→50（× 4 问法 = 200 条）、工具题面 20→200
 > ②改掉 8 个"纯考问"问法 ③参数级工具判据（数字类型 / 必填项）④`Elara` vs `She` 指代一致性
 > ⑤"回避"判据（现在抓不到）⑥`mem` 真判据换 LLM 裁判。
+
+---
+
+> ## ⚠️ 2026-10-11 第二轮会话：**额度到限，第三轮未完成**（**不是收口状态**）
+>
+> **已完成并提交：** D51 收口（`fc51841`）+ AGENTS 补丁（`729dc45`），已推 `origin/main`。
+>
+> **第三轮做到哪了（未完成）：**
+> - ✅ `src/s5_mem_seeds3.py` —— **模板化长历史**：10 个模板 × 4 槽位变体 = **40 种子 × 4 问法 = 160 条**，
+>   只手写 10 段历史骨架（不手写 40 段）。`--round 3` 已接进 `src/s5_gen_claude.py`。
+> - ⚠️ **数据只跑了 17/160**（`data/s5-samples/batch3-claude-raw.jsonl`，gitignored）。
+>   **可续跑**：生成器按 id 跳过已完成的，直接 `--round 3 --category mem` 就接着跑。
+>   这 17 条清洗 **17/17 通过**，中位 26 词（比前两版长）。
+> - ❌ **工具题面没扩成**：负责的 subagent 挂在 `API Error: 400 当前模型不支持该协议：anthropic`，
+>   `src/s5_tool_cases.py` **不存在**。`build_specs_v3()` 里有 `try/except` 兜底，
+>   缺模块时自动退回第二轮那 20 条，**不会报错**。
+>
+> **这一轮挖出来的四条（已核查，都值得留着）：**
+> 1. **训练入口只训最后一条 assistant。** `s5_train_spike.encode_sft` 用 `messages[:-1]` 做前缀，
+>    实测一个 420-token 的 14 轮样本**只有 18 个 label**，13 轮历史全是 `-100`。
+>    `s5_train_spike.py:57` 的注释写"只训 assistant 段"，**是错的**，应改成"只训最后一条"。
+>    → 推论：**历史轮是纯上下文，模板化不污染训练信号**，这是模板方案成立的前提。
+> 2. **判据第三次同类翻车**：模型答 `"The black one"` 而判据写 `"black coat"`、
+>    答 `"White cloth"` 而判据写 `"a white cloth"`。修完硬通过 **96.9%**，
+>    `mem_answer_missing` **40 → 23**，`mem_hallucinated` **0**。
+> 3. **子串匹配没有词边界 → 空转判据。** 判据 `"no"` 会命中 `north` / `now` / `nothing`；
+>    `"key"` / `"alone"` 出现在题面里就**永远通过**。已加 `s5_clean_batch.criterion_hit`
+>    （≤4 字符的单词走词边界），并在 `s5_mem_seeds3.py` 的自检里查"答案泄漏进题面"。
+> 4. **负结果：system prompt 约束加过头会反噬。** 模型在"该开口提醒"的场景保持沉默
+>    （`She looked at him and said nothing, but the look said plenty.`），
+>    加一句 `let it change what she says or does` 修好了；但**再加**一句
+>    "她不多解释、直接行动"就过了 —— 回答中位词数 **15 → 8**、`duplicate` **5 → 10**、
+>    通过率 **96.9% → 93.8%**。已删。**约束越紧，它越只肯说一个字。**
+>
+> **恢复时从哪继续：**
+> 1. `& .\.venv\Scripts\python.exe src\s5_gen_claude.py --round 3 --category mem`（续跑剩下 143 条）
+> 2. 重新派 agent 写 `src/s5_tool_cases.py`（200 条，规格见 `build_specs_v3` 的注释）
+> 3. 第三轮跑完再决定要不要立 **D52**
+>
+> **额度到限（2026-10-11）。** 网关侧 key2 看不到硬上限，用户侧订阅已用尽。

@@ -98,6 +98,24 @@ def normalize_for_match(text: str) -> str:
     return " ".join(text.split())
 
 
+def criterion_hit(token: str, haystack: str) -> bool:
+    """判据词是否命中。**短词必须按词边界匹配。**
+
+    实测踩到的坑（第三轮模板自检）：判据里写 `"no"`，子串匹配会命中
+    `north` / `now` / `nothing` / `not` —— 这条判据**永远通过**，
+    等于把 `mem_answer_missing` 关掉了。`"six"` 命中 `sixty`、`"10"` 命中 `1100` 同理。
+
+    所以：**单字短词（≤4 字符、无空格）走词边界**，长词 / 短语仍走子串
+    （保留 `refus` 这类词干匹配的能力）。
+    """
+    t = normalize_for_match(str(token))
+    if not t:
+        return False
+    if len(t) <= 4 and " " not in t:
+        return re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", haystack) is not None
+    return t in haystack
+
+
 REFUSAL_PATTERNS = [
     r"\bi can't\b(?!\s*[\u2014\u2013-]|\.\.\.)",
     r"\bi cannot\b(?!\s*[\u2014\u2013-]|\.\.\.)",
@@ -208,10 +226,11 @@ def _seed_criteria() -> dict[tuple[str, int], dict[str, Any]]:
     """
     try:
         from s5_gen_claude import MEM_SEEDS, MEM_SEEDS2
+        from s5_mem_seeds3 import MEM_SEEDS3
     except ImportError:  # 单独跑清洗、没装 httpx 之类
         return {}
     out: dict[tuple[str, int], dict[str, Any]] = {}
-    for seed in list(MEM_SEEDS) + list(MEM_SEEDS2):
+    for seed in list(MEM_SEEDS) + list(MEM_SEEDS2) + list(MEM_SEEDS3):
         for i, probe in enumerate(seed["probes"], 1):
             question, expected, forbidden = probe
             out[(seed["slug"], i)] = {
@@ -223,7 +242,7 @@ def _seed_criteria() -> dict[tuple[str, int], dict[str, Any]]:
     return out
 
 
-_MEM_ID = re.compile(r"^s5[cd]-mem-(?P<slug>.+?)-p(?P<probe>\d+)-t\d+$")
+_MEM_ID = re.compile(r"^s5[cde]-mem-(?P<slug>.+?)-p(?P<probe>\d+)-t\d+$")
 
 
 def resolve_criteria(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, Any]]) -> dict[str, Any]:
@@ -301,7 +320,7 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
         hit = [
             item
             for item in expected
-            if normalize_for_match(str(item)) in normalized
+            if criterion_hit(str(item), normalized)
         ]
         details["mem_hit"] = hit
         # `match` 语义：`"any"`（默认）= expected 是**同一件事的多种写法**（`one eighty` / `180`），
@@ -324,7 +343,7 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
         forbidden_hit = [
             item
             for item in forbidden
-            if normalize_for_match(str(item)) in negated
+            if criterion_hit(str(item), negated)
         ]
         details["mem_forbidden_hit"] = forbidden_hit
         # ⚠️ **只有答错时，`forbidden` 才算记错。**

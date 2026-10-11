@@ -44,6 +44,13 @@ sys.path.insert(0, str(REPO / "src"))
 
 from s5_gen_batch import TOOL_SCHEMAS  # noqa: E402
 from s5_gen_samples import clean_completion  # noqa: E402
+from s5_mem_seeds3 import MEM_SEEDS3  # noqa: E402
+
+# 第三轮的工具题面（由模板化扩到 ~200 条）。模块还没落地时退回第二轮那 20 条。
+try:
+    from s5_tool_cases import TOOL_CASES_CLAUDE as TOOL_CASES_V3
+except ImportError:  # pragma: no cover
+    TOOL_CASES_V3 = None  # type: ignore[assignment]
 
 DEFAULT_BASE_URL = "http://<private-relay-host>"
 DEFAULT_MODEL = "claude-opus-4-6-thinking"
@@ -53,6 +60,9 @@ DEFAULT_REASONING_OUT = REPO / "data/s5-samples/batch200-claude-reasoning.jsonl"
 # 第二轮：长历史 mem + 工具调用（RP 不再加）
 DEFAULT_OUT_V2 = REPO / "data/s5-samples/batch2-claude-raw.jsonl"
 DEFAULT_REASONING_OUT_V2 = REPO / "data/s5-samples/batch2-claude-reasoning.jsonl"
+# 第三轮：模板化长历史 mem（40 种子 × 4 问法 = 160）+ 扩量工具题面
+DEFAULT_OUT_V3 = REPO / "data/s5-samples/batch3-claude-raw.jsonl"
+DEFAULT_REASONING_OUT_V3 = REPO / "data/s5-samples/batch3-claude-reasoning.jsonl"
 
 # 「high effort」：探针 C 配置（`thinking.budget_tokens`）。⚠️ 探针**没能证明**它真的
 # 抬高思考量（A/B/C 三档 reasoning_len 分别 250/233/242，几乎一样）—— 待实测。
@@ -73,7 +83,17 @@ SYSTEM_MEM = (
     "Earlier turns contain details about Elara's circumstances. When a detail is relevant now, "
     "use it the way someone would use a thing they already know — never announce that you are "
     "remembering it, never list it, never say 'as you mentioned'. "
-    "When a detail is not relevant, leave it alone."
+    "When a detail is not relevant, leave it alone. "
+    # ⚠️ 这一段是第三轮加的。实测教训：不写这句，模型在"该开口提醒"的场景会**保持沉默**
+    # （`She looked at him and said nothing, but the look said plenty.`）—— 因为历史里
+    # 把 Elara 写成了寡言的人，模型就一路寡言下去。但记忆数据的价值**恰恰是让记忆改变行为**：
+    # 用户要去做一件和记忆冲突的事时，角色得说出来。
+    # 注意这和 D45「反 AI 味」不冲突 —— 要的是**用**记忆，不是**宣布**自己在回忆。
+    #
+    # ⚠️ 别再加"她不多解释、直接行动"这类话 —— 实测加了之后回答中位词数 15 → 8、
+    # `duplicate` 5 → 10、通过率 96.9% → 93.8%。**约束越紧，它越只肯说一个字。**
+    "If a detail Elara already knows would change what she says or does, let it change what "
+    "she says or does — do not stay silent about a thing that matters."
 )
 
 # 20 个 RP 场景（10 旧 + 10 新）。旧 10 个沿用 `s5_gen_batch.py`，保证与 50 条批次可比。
@@ -967,24 +987,43 @@ def build_specs() -> list[dict[str, Any]]:
     return specs
 
 
+def _tool_specs(
+    cases: list[tuple[str, str, str]], prefix: str
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": f"{prefix}-tool-{slug}",
+            "category": "tool",
+            "slug": slug,
+            "messages": [
+                {"role": "system", "content": SYSTEM_TOOL_CLAUDE},
+                {"role": "user", "content": user},
+            ],
+            "expected": expected,
+            "temperature": 0.1,
+            "max_tokens": 512,
+        }
+        for slug, user, expected in cases
+    ]
+
+
 def build_specs_v2() -> list[dict[str, Any]]:
     """第二轮：**长历史 mem + 工具调用**。RP 不再加（160 条已够锚点量）。"""
     specs = _mem_specs(MEM_SEEDS2, "s5d", MEM_TEMPERATURES_V2)
-    for slug, user, expected in TOOL_CASES_CLAUDE:
-        specs.append(
-            {
-                "id": f"s5d-tool-{slug}",
-                "category": "tool",
-                "slug": slug,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_TOOL_CLAUDE},
-                    {"role": "user", "content": user},
-                ],
-                "expected": expected,
-                "temperature": 0.1,
-                "max_tokens": 512,
-            }
-        )
+    specs += _tool_specs(TOOL_CASES_CLAUDE, "s5d")
+    return specs
+
+
+def build_specs_v3() -> list[dict[str, Any]]:
+    """第三轮：**模板化长历史 mem（40 种子 × 4 问法 = 160）+ 扩量工具题面**。
+
+    和第二轮的区别：
+    - mem 种子由 `s5_mem_seeds3.py` 的 **10 个模板 × 4 槽位变体**展开，不是手写 40 段历史
+      （依据：实测只训最后一条 assistant，历史轮不进梯度 → 模板化的历史不污染训练信号）；
+    - 工具题面换成 `s5_tool_cases.py` 的扩量表（模块缺失时退回第二轮那 20 条）。
+    """
+    specs = _mem_specs(MEM_SEEDS3, "s5e", MEM_TEMPERATURES_V2)
+    specs += _tool_specs(TOOL_CASES_V3 or TOOL_CASES_CLAUDE, "s5e")
     return specs
 
 
@@ -1073,9 +1112,9 @@ def main() -> None:
     parser.add_argument(
         "--round",
         type=int,
-        choices=[1, 2],
+        choices=[1, 2, 3],
         default=1,
-        help="1 = 200 条那批（RP + 6 轮 mem）；2 = 长历史 mem + 工具调用",
+        help="1 = 200 条那批（RP + 6 轮 mem）；2 = 长历史 mem + 工具；3 = 模板化 mem + 扩量工具",
     )
     parser.add_argument("--limit", type=int, default=0, help="0 = 不限")
     parser.add_argument("--workers", type=int, default=3)
@@ -1088,13 +1127,19 @@ def main() -> None:
     if not args.key_path.read_text(encoding="utf-8-sig").strip():
         raise SystemExit(f"key 文件是空的：{args.key_path}")
 
-    specs = build_specs() if args.round == 1 else build_specs_v2()
+    specs = {1: build_specs, 2: build_specs_v2, 3: build_specs_v3}[args.round]()
     if args.out is None:
-        args.out = DEFAULT_OUT if args.round == 1 else DEFAULT_OUT_V2
+        args.out = {
+            1: DEFAULT_OUT,
+            2: DEFAULT_OUT_V2,
+            3: DEFAULT_OUT_V3,
+        }[args.round]
     if args.reasoning_out is None:
-        args.reasoning_out = (
-            DEFAULT_REASONING_OUT if args.round == 1 else DEFAULT_REASONING_OUT_V2
-        )
+        args.reasoning_out = {
+            1: DEFAULT_REASONING_OUT,
+            2: DEFAULT_REASONING_OUT_V2,
+            3: DEFAULT_REASONING_OUT_V3,
+        }[args.round]
     if args.category != "all":
         specs = [s for s in specs if s["category"] == args.category]
     if args.limit:
