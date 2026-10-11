@@ -94,6 +94,14 @@ type(scope): msg
 3. 结论按第三节标注 **已核查 / 待实测 / 推测**；要展开就空一行写在正文。
 4. **速度数字必须带 `clocks.sm`。** 本机 GPU 空闲时会停在 ~780 MHz（上限 3105 MHz），
    同一条命令实测差 **1.9x**（14.0 → 26.7 ms/token）。**不同时间点的数字不能直接对比。**
+   **但 `clocks.sm` 不够：它抓不到"别的进程在抢 GPU"。** 实测教训（D50）——同时开着
+   两个 `pytest` 时训练步 **56.7 s**，GPU 空载重跑同一命令 **1.66 s**（**差 50 倍**），
+   而两次 `clocks.sm` 都是 2475-2490 MHz，**频率上完全看不出来**。
+   所以**训练/推理计时前先确认 GPU 空载**：
+   ```powershell
+   nvidia-smi --query-gpu=utilization.gpu,memory.used,clocks.sm --format=csv,noheader
+   nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
+   ```
 5. 不提交 `.venv/` `.hf-cache/` `.pip-cache/` `.tmp/` `__pycache__/`（见 `.gitignore`）。
 6. 碰硬约束（D06/D07/D09/D13/D14/D17/D18）的改动必须带 `Dxx` 引用。
 
