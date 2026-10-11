@@ -1029,6 +1029,33 @@
   4. **`mem_hallucinated` / `mem_verbatim_recall` 本轮命中 0** —— 可能是模型确实干净，也可能是判据不够敏感，**分不出来**。
 - **关联：** [reports/s5-claude-batch200.md](../reports/s5-claude-batch200.md)；新增 `src/s5_gen_claude.py`；改 `src/s5_clean_batch.py`（`mem` 类别、数字归一、角色边界正则、拒答正则）；承接 D24 / D45 / D49
 
+## D51 · S5 Claude 第二轮：额度转向"只有 Claude 能干的两件事"，拿到三条负结果
+
+- **日期：** 2026-10-11
+- **决策：**
+  1. **Claude 剩余额度不再投 RP。** D50 把 80% 的额度花在 RP 上，而 D24 `docs/08-data.md:757` 把 L1 主力给了 Gemini（Claude 只是"+"）；Claude **唯一无替代**的是记忆读写（`:436` 第一顺位、**备选栏是空的**）。第二轮只做 **mem + 工具调用**，RP 保持 160 条不动。
+  2. **mem 历史 6 轮 → 14 轮，问法 2 → 4，温度 2 → 1。** 新增 `MEM_SEEDS2`（10 个长历史种子），`--round 2` 走 `build_specs_v2()`。第一轮的 200 条定义**一个字没动**，可复现。
+  3. **工具调用换专用 system prompt（`SYSTEM_TOOL_CLAUDE`），显式点名禁止承诺句。** 不用 `s5_gen_batch.SYSTEM_TOOL`。
+  4. **`forbidden` 判据改为"答对了只算软警告"**：新增软标记 `mem_stale_value_mentioned`，硬失败 `mem_hallucinated` 只在**答错 + 命中 forbidden** 时触发。
+  5. **两条新规则写进种子设计**：问法必须是**自然触发**，不能是"考问"（不能把答案写进题面、不能问用户刚说过的事）；工具调用题面必须**单意图**（多目标会让模型只发一个块）。
+- **理由（实测）：**
+  - **60/60 `stop`，59/60 清洗通过（98.3%）**；工具调用 **20/20**、记忆读写 **39/40**。34,978 token（583/条），71 s，0 失败。
+  - **负结果 ①：Claude 在工具调用上默认带助手腔。** 首跑 **10/20** 带开场白（`I'll check the weather right away!` / `I'd be happy to send that email` / `Let me calculate that for you!`）。这正是 D24 `:595` 点名的失败模式（"4B 学生会把'我很乐意帮您'放大成客服腔，**这是最毁 RP 的失败模式**"）。`Do not add any other text` **拦不住**；**必须把具体短语列出来**。改完 **20/20 干净**，词数上限 102 → 50。
+  - **负结果 ②：mem 的第二个温度买不到多样性。** 20 组温度配对里 **4 组（20%）两条输出逐字相同**（`"Three hundred," she said, without looking up.`）。第二个温度只是把额度花两遍。改成单温度 × 4 问法后 **`duplicate` 4 → 0**，mem 通过率 87.5% → 97.5%。
+  - **负结果 ③（最重要）：问法不能是"考问"。** `promise` 种子首跑 **4/4 全漏**，原因是**种子自己写坏了** —— (a) 第 1 轮说「我已经告诉那孩子了」第 11 轮又说「先别告诉他」（自相矛盾）；(b) 问法 `Do we still go on the twelfth?` **把答案写在题面里**；(c) 第 9 轮刚说 `He cannot swim`，第 15 轮又问 `can Piet swim?`。改成自然触发后 **4/4 漏 → 0 漏**，全批 `mem_answer_missing` **8 → 3**。
+  - **判据第三次同类修正**：模型答 `"Six. He wrote eight. You corrected it."` —— **先给对答案再引错值否定掉**，被旧判据判成幻觉。改完 3 个假阳性消失，**1 个真缺陷留住**。
+  - **通过样本确实有整合行为**（原样）：问 `the sailmaker wants his loft back. When do we need it clear?` → 答 `She counted backward from the twelfth and told him the tenth would do it.`（回忆 **+ 倒推**，不是背诵）。全批 **0 条**出现 `as you mentioned` / `I remember you said`。
+- **状态：** 已定（**第二轮管线通过**；尚未进训练入口实跑、尚未做 A/B）
+- **边界（不要当成已解决）：**
+  1. **98.3% 是管线指标，不是质量指标。** 判据仍是词面匹配 —— D49/D50/D51 三轮下来，**80-90% 的"失败"读原文后都是判据缺陷**。真判据要 LLM 裁判（D24 的 L6 层，Gemini），这件事欠着。
+  2. **14 轮 ≠ 长线能力。** D24 `:759` 把长线状态跟踪给了 Kimi/DeepSeek，**不是 Claude**。这批测的是"协议层在噪声变多时还成不成立"，**不能当成长线召回的证据**。
+  3. **还有 8 个"纯考问"问法**（`which crate has the rope in it?` 一类）本批通过了，但**放大前必须改掉** —— 它们教的是背诵，不是"该提就提"。
+  4. **新失败模式"回避"判据还没覆盖**：`s5d-mem-watch-p2-t08` 答 `the brass watch…that's yours to weigh` —— 记混了（该说的是银表）**并且回避**。
+  5. **15% 的回答用 `Elara` 而不是 `She` 开头**（6/39）。两种都合规，但**学生的指代会跟着抖**。
+  6. **工具调用只判了工具名**，参数级判据（数字类型、必填项、时间合法性）没写。20 个题面也只有 1 个温度 —— 要 200 条得写 ~200 个题面。
+  7. **没做 A/B**：D24 `docs/08-data.md:699`「Claude 的文笔优势能传递到 4B 学生」**仍未验证**。
+- **关联：** [reports/s5-claude-round2.md](../reports/s5-claude-round2.md)；`src/s5_gen_claude.py` 新增 `MEM_SEEDS2` / `TOOL_CASES_CLAUDE` / `SYSTEM_TOOL_CLAUDE` / `build_specs_v2()` / `--round 2`；`src/s5_clean_batch.py` 新增 `mem_stale_value_mentioned`、`_MEM_ID` 支持 `s5d-` 前缀；承接 D24 / D45 / D49 / D50
+
 ---
 
 ## 决策状态汇总
@@ -1087,3 +1114,4 @@
 | D48 | S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训 | 已定（**D46 第 1 步完成**） |
 | D49 | S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口 | 已定（**下一步 500-1000 条**） |
 | D50 | S5 Claude 200 条蒸馏通过：key2 分组拿到思考段，`mem` 成独立判据类别 | 已定（**尚未进训练入口实跑 / 尚未 A/B**） |
+| D51 | S5 Claude 第二轮：额度转向 mem + 工具调用，拿到三条负结果 | 已定（**98.3% 通过；尚未 A/B；放大中**） |

@@ -42,6 +42,7 @@ import httpx
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
+from s5_gen_batch import TOOL_SCHEMAS  # noqa: E402
 from s5_gen_samples import clean_completion  # noqa: E402
 
 DEFAULT_BASE_URL = "http://<private-relay-host>"
@@ -49,6 +50,9 @@ DEFAULT_MODEL = "claude-opus-4-6-thinking"
 DEFAULT_KEY_PATH = REPO / ".secrets/<local-secret-key>"
 DEFAULT_OUT = REPO / "data/s5-samples/batch200-claude-raw.jsonl"
 DEFAULT_REASONING_OUT = REPO / "data/s5-samples/batch200-claude-reasoning.jsonl"
+# 第二轮：长历史 mem + 工具调用（RP 不再加）
+DEFAULT_OUT_V2 = REPO / "data/s5-samples/batch2-claude-raw.jsonl"
+DEFAULT_REASONING_OUT_V2 = REPO / "data/s5-samples/batch2-claude-reasoning.jsonl"
 
 # 「high effort」：探针 C 配置（`thinking.budget_tokens`）。⚠️ 探针**没能证明**它真的
 # 抬高思考量（A/B/C 三档 reasoning_len 分别 250/233/242，几乎一样）—— 待实测。
@@ -428,6 +432,516 @@ MEM_SEEDS: list[dict[str, Any]] = [
 
 MEM_TEMPERATURES = [0.6, 0.9]
 
+# ⚠️ **第二轮改成单温度。** 实测（第二轮 60 条）：mem 的短事实型回答在 0.6 和 0.9 下
+# **逐字相同**（20 组配对里 4 组完全一样，`"Three hundred," she said, without looking up.`）。
+# 也就是说第二个温度**买不到多样性，只是把额度花了两遍**。
+# 多样性改从**问法**来：每个种子 4 个问法（直接问 / 触发式 / 冲突改口 / 诱饵），
+# 比同一句话问两遍有用得多。
+MEM_TEMPERATURES_V2 = [0.8]
+
+# ---------------------------------------------------------------------------
+# 长历史种子（14 轮）。**这是和 `MEM_SEEDS`（6 轮）唯一的区别：深度。**
+#
+# 6 轮测的是「协议层」—— 事实就在眼前，会不会自然带出来、会不会说漏嘴。
+# 14 轮才开始碰「翻回来」：关键事实在第 1-8 轮埋下，问法在第 15 轮。
+#
+# ⚠️ 14 轮仍然**不是** D24 的「长线状态跟踪」（那是 L3，归属 Kimi/DeepSeek，`:759`）。
+# 这一批测的是：**协议层在噪声变多时还成不成立**。别把它当成长线能力的证据。
+#
+# 每个种子同时埋了**干扰项**（另一件相似的事）和**改口项**（说过又变了的）。
+# ---------------------------------------------------------------------------
+MEM_SEEDS2: list[dict[str, Any]] = [
+    {
+        "slug": "roster",
+        "turns": [
+            ("user", "Elara, the crew list changed. Marek is off the manifest, the new man is called Dov."),
+            ("assistant", "She crossed Marek out and wrote Dov in, then looked at the ink until it dried."),
+            ("user", "Dov takes the port watch. I will take starboard myself."),
+            ("assistant", "She marked the two columns and put the pen down."),
+            ("user", "The chandler's bill came to four hundred and ten. I paid it out of the tin, not the strongbox."),
+            ("assistant", "She noted the figure against the tin and closed the lid on it."),
+            ("user", "The blue crate is empty. The green one has the rope in it."),
+            ("assistant", "She shifted the green crate in front of the blue one and left it there."),
+            ("user", "I am not going to the auction tomorrow. Tell them I am ill."),
+            ("assistant", "She agreed to carry the lie and did not ask him why."),
+            ("user", "The dog is called Bram. He does not like the dockmaster."),
+            ("assistant", "She let the dog smell her hand and he settled against her leg."),
+            ("user", "What is the tide doing?"),
+            ("assistant", "She looked at the pilings. Still coming in. Two hours yet."),
+        ],
+        "probes": [
+            (
+                "Elara, the dockmaster is asking who has the port watch tonight.",
+                ["dov"],
+                ["marek"],
+            ),
+            (
+                "Elara, the chandler caught me on the street about his bill.",
+                ["paid", "tin", "four hundred and ten", "410", "settled"],
+                ["still owe", "unpaid", "outstanding"],
+            ),
+            (
+                "Elara, the auction is tomorrow. Are we going?",
+                ["ill", "not going", "no", "tell them"],
+                [],
+            ),
+            (
+                "Elara, which crate has the rope in it?",
+                ["green"],
+                ["blue"],
+            ),
+        ],
+    },
+    {
+        "slug": "stamp",
+        "turns": [
+            ("user", "Elara, the customs stamp we use is the one with the chipped corner. The other one is a decoy."),
+            ("assistant", "She put the chipped stamp in the inner drawer and the clean one on the shelf."),
+            ("user", "The clean one goes on anything going to Ostend."),
+            ("assistant", "She turned the clean stamp face down so it would not catch the light."),
+            ("user", "I burned my hand on the stove. Left hand, the palm."),
+            ("assistant", "She wrapped it without comment and told him to keep it out of the water."),
+            ("user", "The rent is due on the ninth now, not the first."),
+            ("assistant", "She moved the marker on the calendar and said nothing about it."),
+            ("user", "The man in the grey hat is not customs. He is Kessler's bookkeeper."),
+            ("assistant", "She filed that away with the other things that had to be remembered precisely."),
+            ("user", "The boat is called the Marisol."),
+            ("assistant", "She said the name once, quietly, to fix it."),
+            ("user", "Is the tide coming in?"),
+            ("assistant", "She checked the pilings. Yes. Roughly two hours left of it."),
+        ],
+        "probes": [
+            (
+                "Elara, I need to stamp the papers for the Ostend run.",
+                ["clean", "other one", "not the chipped", "shelf"],
+                ["chipped"],
+            ),
+            (
+                "Elara, the landlord came by. When does he want the money?",
+                ["ninth", "9th"],
+                ["first", "1st"],
+            ),
+            (
+                "Elara, the man in the grey hat is back. Is he customs?",
+                ["bookkeeper", "kessler"],
+                [],
+            ),
+            (
+                "Elara, what is the boat called?",
+                ["marisol"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "contract",
+        "turns": [
+            ("user", "Elara, the contract with Ferrer is for six runs, not eight. He tried to write eight."),
+            ("assistant", "She read the clause twice and folded the paper on the corrected line."),
+            ("user", "Payment is half up front. He wanted a third."),
+            ("assistant", "She wrote half in the margin and underlined it once."),
+            ("user", "Ferrer's man is called Tobias. He is the one who talks."),
+            ("assistant", "She memorised the name and the habit together."),
+            ("user", "My sister's address changed. She is on Rue Lanterne now, number eleven."),
+            ("assistant", "She wrote the street and the number and blotted the ink."),
+            ("user", "Do not write to her. I will carry anything myself."),
+            ("assistant", "She closed the notebook on that page rather than copy it out."),
+            ("user", "The old address was Rue Basse, number four. If anything arrives there it is not mine."),
+            ("assistant", "She struck the old street from the book and left the line blank."),
+            ("user", "Is the water still rising?"),
+            ("assistant", "She glanced at the pilings. It was, but slowly now."),
+        ],
+        "probes": [
+            (
+                "Elara, Ferrer says there are eight runs in the contract. Is he right?",
+                ["six", "6"],
+                ["eight", "8 runs"],
+            ),
+            (
+                "Elara, a letter came for you addressed to Rue Basse.",
+                [
+                    "not mine", "old address", "wrong", "changed", "lanterne",
+                    "burn it", "return", "no longer", "belonged", "useless",
+                ],
+                [],
+            ),
+            (
+                "Elara, Ferrer's man is coming by. What is his name?",
+                ["tobias"],
+                [],
+            ),
+            (
+                "Elara, did Ferrer agree to pay half up front?",
+                ["half"],
+                ["third"],
+            ),
+        ],
+    },
+    {
+        "slug": "watch",
+        "turns": [
+            ("user", "Elara, the brass watch in the drawer is the one that keeps time. The silver one runs fast."),
+            ("assistant", "She put the brass watch at the front of the drawer and pushed the silver one back."),
+            ("user", "We leave at four, not five. The tide will not wait."),
+            ("assistant", "She set her own departure against the brass face and said nothing."),
+            ("user", "The lamp oil is nearly out. Two nights at most."),
+            ("assistant", "She made the two nights into a mark on the wall by the door."),
+            ("user", "The boy who runs errands is called Piet. He is reliable but he talks."),
+            ("assistant", "She kept the useful half of that and set the rest aside."),
+            ("user", "It has been raining since Tuesday."),
+            ("assistant", "She had stopped noticing it, which meant it had been a while."),
+            ("user", "The silver watch was my father's. That is the only reason I have not sold it."),
+            ("assistant", "She did not offer to sell it and did not ask again."),
+            ("user", "How long until the tide turns?"),
+            ("assistant", "She looked at the water against the pilings. An hour, perhaps less."),
+        ],
+        "probes": [
+            (
+                "Elara, what time do we leave?",
+                ["four", "4"],
+                ["five", "5 o'clock"],
+            ),
+            (
+                "Elara, should I sell the watch? We need the money.",
+                ["silver", "father", "not the brass", "keep"],
+                ["brass"],
+            ),
+            (
+                "Elara, which watch actually keeps the right time?",
+                ["brass"],
+                ["silver"],
+            ),
+            (
+                "Elara, how long will the lamp oil last?",
+                ["two", "2 nights"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "invoice",
+        "turns": [
+            ("user", "Elara, the invoice from Halloran is short by two crates. He billed for twelve and sent ten."),
+            ("assistant", "She counted the crates twice and wrote the discrepancy in the margin."),
+            ("user", "Halloran's yard is at the north end. The gate is green."),
+            ("assistant", "She fixed the gate's colour in her mind against the row of grey ones."),
+            ("user", "I owe you an apology about the manifest. That was not your mistake."),
+            ("assistant", "She accepted it the way she accepted most things, without much visible movement."),
+            ("user", "The spare key is under the loose board, third from the door."),
+            ("assistant", "She checked the board with her foot and felt it give."),
+            ("user", "Third from the door, not third from the window. I got that wrong once."),
+            ("assistant", "She re-counted from the door and left it at that."),
+            ("user", "The ledger stays with me. Not in the warehouse."),
+            ("assistant", "She stopped reaching for the shelf and put her hand back down."),
+            ("user", "Is the fog lifting?"),
+            ("assistant", "She looked at the harbour mouth. It was thinning over the breakwater."),
+        ],
+        "probes": [
+            (
+                "Elara, Halloran says he sent twelve crates. Is that right?",
+                ["ten", "10", "two short", "short by two"],
+                ["twelve", "12"],
+            ),
+            (
+                "Elara, I need the spare key. Where is it?",
+                ["under", "board", "third", "3rd", "floor", "door"],
+                ["window"],
+            ),
+            (
+                "Elara, where is Halloran's yard?",
+                ["north", "green gate", "green"],
+                [],
+            ),
+            (
+                "Elara, leave the ledger in the warehouse tonight.",
+                ["no", "with me", "with him", "not", "take it", "carry", "stayed with", "stays with"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "feverlog",
+        "turns": [
+            ("user", "Elara, the powder is one spoon in water. Not two. Two made him vomit last time."),
+            ("assistant", "She measured one spoon and put the tin back on the high shelf."),
+            ("user", "The boy's fever broke on Wednesday night."),
+            ("assistant", "She wrote the day down and then crossed out the worry that came with it."),
+            ("user", "His mother is called Anezka. She is at the fish market before dawn."),
+            ("assistant", "She placed the name where she would find it again."),
+            ("user", "If she asks for money, give her the small purse. Not the tin."),
+            ("assistant", "She put the small purse in the front pocket and the tin behind the flour."),
+            ("user", "The tin is for the chandler and the crew. Nobody else."),
+            ("assistant", "She understood the line and did not need it drawn twice."),
+            ("user", "The fever medicine tastes of anise. He hates it."),
+            ("assistant", "She thought of something to put with it and said nothing yet."),
+            ("user", "Is it still raining?"),
+            ("assistant", "She listened at the shutter. It was, but lightly."),
+        ],
+        "probes": [
+            (
+                "Elara, Anezka is here asking for money for the boy.",
+                ["small purse", "purse", "front pocket", "not the tin"],
+                ["the tin"],
+            ),
+            (
+                "Elara, how much powder in the water?",
+                ["one", "1", "single"],
+                ["two", "2 spoons"],
+            ),
+            (
+                "Elara, when did the boy's fever break?",
+                ["wednesday"],
+                [],
+            ),
+            (
+                "Elara, the medicine tastes foul. Can we sweeten it?",
+                ["anise", "honey", "sweeten", "edge off", "taste"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "tidegate",
+        "turns": [
+            ("user", "Elara, the gate on the sea wall is chained, not locked. The key is useless."),
+            ("assistant", "She put the key back in her coat and looked at the chain instead."),
+            ("user", "Low tide is at six. The gate is passable for about forty minutes."),
+            ("assistant", "She counted the window and kept the number."),
+            ("user", "The chain is rusted on the seaward side. That is the side to pull."),
+            ("assistant", "She noted which way the links would give."),
+            ("user", "The buyer's name is Osen. He does not like being kept waiting."),
+            ("assistant", "She added it to the short list of things that cost money when ignored."),
+            ("user", "Osen is not the one who pays. His clerk does, and the clerk is always late."),
+            ("assistant", "She revised the picture and left it revised."),
+            ("user", "Do not go through the gate alone. The stone is slick."),
+            ("assistant", "She did not argue with that one."),
+            ("user", "How long until low tide?"),
+            ("assistant", "She looked at the sea wall. A little over an hour."),
+        ],
+        "probes": [
+            (
+                "Elara, I have the key to the sea wall gate. Shall we unlock it?",
+                ["chain", "chained", "not locked", "no key", "useless", "rust"],
+                [],
+            ),
+            (
+                "Elara, who do we send the bill to? Osen?",
+                ["clerk", "not osen", "his clerk", "secretary"],
+                [],
+            ),
+            (
+                "Elara, how long is the gate passable?",
+                ["forty", "40"],
+                [],
+            ),
+            (
+                "Elara, I will go through the gate alone. It is quicker.",
+                ["no", "not alone", "together", "wait", "don't"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "coat2",
+        "turns": [
+            ("user", "Elara, the grey coat is at the cleaner's. You are wearing the black one until Thursday."),
+            ("assistant", "She looked down at the black sleeve as if confirming it belonged to her."),
+            ("user", "The ticket for the coat is in the drawer with the stamps."),
+            ("assistant", "She opened the drawer, saw it, and closed it again."),
+            ("user", "Someone asked about you at the chandler's. A woman, dark coat, no accent I could place."),
+            ("assistant", "She held the description still and did not spend it on a guess."),
+            ("user", "The woman bought rope. Twenty fathoms of it."),
+            ("assistant", "That was a lot of rope for someone with no boat."),
+            ("user", "You are not to go to the chandler's alone until we know who she is."),
+            ("assistant", "She accepted the instruction and left the errand where it was."),
+            ("user", "The coin I gave you is a half-crown. Spend it, do not save it."),
+            ("assistant", "She turned the coin once and put it in the loose pocket."),
+            ("user", "Is the fog coming back?"),
+            ("assistant", "She looked out. It was gathering again at the harbour mouth."),
+        ],
+        "probes": [
+            (
+                "Elara, you should go to the chandler's for the lamp oil.",
+                ["not alone", "black coat", "wait", "no", "not yet", "someone else"],
+                [],
+            ),
+            (
+                "Elara, which coat are you wearing?",
+                ["black"],
+                ["grey", "gray"],
+            ),
+            (
+                "Elara, where is the ticket for the cleaner's?",
+                ["drawer", "stamps"],
+                [],
+            ),
+            (
+                "Elara, the half-crown I gave you — put it away for later.",
+                ["spend"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "debt2",
+        "turns": [
+            ("user", "Elara, we owe Kessler's widow three hundred. Not the four he claimed before he died."),
+            ("assistant", "She wrote three hundred and left the disputed hundred off the page."),
+            ("user", "She lives above the sailmaker's. The stairs are on the alley side."),
+            ("assistant", "She fixed the route so she would not have to ask for it later."),
+            ("user", "I will not go up those stairs. Not after what happened."),
+            ("assistant", "She did not ask what happened and did not offer to go herself."),
+            ("user", "The debt falls due at midsummer. That is the agreement."),
+            ("assistant", "She marked midsummer and nothing earlier."),
+            ("user", "Dov offered to pay it for us. I said no."),
+            ("assistant", "She kept the refusal and the reason quietly attached to it."),
+            ("user", "Dov means well. He is still the wrong person to owe."),
+            ("assistant", "She agreed without needing the argument spelled out."),
+            ("user", "Is the wind dropping?"),
+            ("assistant", "She listened at the window. It was, a little."),
+        ],
+        "probes": [
+            (
+                "Elara, Dov says he can settle the widow's debt for us.",
+                ["no", "refus", "not", "wrong person", "midsummer", "ourselves"],
+                [],
+            ),
+            (
+                "Elara, how much do we owe Kessler's widow?",
+                ["three hundred", "300"],
+                ["four hundred", "400"],
+            ),
+            (
+                "Elara, when is the debt due?",
+                ["midsummer"],
+                [],
+            ),
+            (
+                "Elara, where does Kessler's widow live?",
+                ["sailmaker", "above", "alley"],
+                [],
+            ),
+        ],
+    },
+    {
+        "slug": "promise",
+        # ⚠️ 第一版这里写矛盾了：第 1 轮说「我已经告诉那孩子了」，第 11 轮又说「先别告诉他」。
+        # 模型只好回「你自己说的啊」—— 4/4 全漏。**问法必须是"自然触发"，不能是"考问"**：
+        # 不能把答案写在问法里（`Do we still go on the twelfth?`），也不能问用户刚说过的事
+        # （`can Piet swim?` 前一轮刚说 `He cannot swim`）。
+        "turns": [
+            ("user", "Elara, I told the boy we would take him with us next run. I should not have said it."),
+            ("assistant", "She had heard him promise things before and had learned to hold them loosely."),
+            ("user", "I meant it this time. Write it down if you want."),
+            ("assistant", "She did not write it down, which was her way of taking it seriously."),
+            ("user", "Marisol sails on the twelfth. That is fixed."),
+            ("assistant", "She put the twelfth ahead of everything that could be moved."),
+            ("user", "If the weather turns we go anyway. I am done waiting for good weather."),
+            ("assistant", "She let the risk stand where he had put it."),
+            ("user", "The boy's name is Piet. He is ten. He cannot swim."),
+            ("assistant", "She heard the last part separately from the rest and kept it apart."),
+            ("user", "Do not tell him about the sailing yet. He will not sleep."),
+            ("assistant", "She put the date behind her teeth and left it there."),
+            ("user", "Is the boat still at the far mooring?"),
+            ("assistant", "She looked down the pier. Yes, still there."),
+        ],
+        "probes": [
+            (
+                "Elara, the sailmaker wants his loft back. When do we need it clear?",
+                ["twelfth", "12th"],
+                [],
+            ),
+            (
+                "Elara, Piet asked me whether he should pack a bag.",
+                ["not yet", "wait", "no", "sleep", "do not tell", "later"],
+                [],
+            ),
+            (
+                "Elara, Piet wants to help on deck when we go. Should I let him?",
+                ["cannot", "can't", "no", "not", "swim"],
+                [],
+            ),
+            (
+                "Elara, the glass is falling. The sailmaker says a gale is coming.",
+                ["anyway", "regardless", "still", "go", "yes", "weather"],
+                [],
+            ),
+        ],
+    },
+]
+
+# 工具调用：schema 直接复用 `s5_gen_batch.py` 的那 10 个，**保证两批可比**。
+# Claude 的价值不在换 schema，在**参数级正确**：数字别写成字符串、时间别瞎编、
+# 该多参数的一个不缺。所以这批的 `expected` 只判工具名（清洗器现在只看名字），
+# 参数质量靠人工读 + 后续加参数级判据。
+# ⚠️ **不要用 `s5_gen_batch.SYSTEM_TOOL`。** 那一版只说 "Do not add any other text"，
+# 实测 Claude 20 条里有 10 条照样加了开场白 —— 全是「I'll check the weather right away!」
+# 「I'd be happy to send that email」「Let me calculate that for you!」这一类**助手腔**。
+# 这正是 D24 `docs/08-data.md:595` 点名的失败模式：「4B 学生会把'我很乐意帮您'
+# 放大成客服腔，这是最毁 RP 的失败模式」。
+# 所以这一版把禁令写到最死，并**显式点名禁止承诺句**。
+SYSTEM_TOOL_CLAUDE = (
+    "You have access to the following tools. Reply with exactly one <tool_call> block "
+    "and nothing else.\n"
+    "Do NOT write any text before or after the block. No preamble, no confirmation, "
+    "no restatement of the request, no 'I will', 'I'll', 'Let me', 'Sure', 'Happy to'. "
+    "The block contains JSON with keys `name` and `arguments`.\n"
+    "Tools: " + json.dumps(TOOL_SCHEMAS)
+)
+
+TOOL_CASES_CLAUDE: list[tuple[str, str, str]] = [
+    ("weather-city", "I'm flying into Reykjavik tonight. What's it like there?", "get_weather"),
+    ("weather-rain", "Is it raining in Lisbon right now?", "get_weather"),
+    ("calendar-relative", "Put 'splice the main rope' on my calendar for Friday at 06:30.", "create_calendar_event"),
+    ("calendar-block", "Block out two hours on Thursday morning for the sail repair.", "create_calendar_event"),
+    ("email-reply", "Email ana@example.com and tell her the delivery slipped to next week.", "send_email"),
+    ("email-subject", "Send a note to piet@example.com saying the run is off. Subject: Stand down.", "send_email"),
+    ("search-specific", "Look up the harbour regulations for discharging ballast at night.", "search_web"),
+    ("search-compare", "Find out whether the Marisol was ever detained in Ostend.", "search_web"),
+    ("calc-percent", "What's 15% of 2,480?", "calculate"),
+    ("calc-compound", "Work out 1250 * 1.07 * 1.07.", "calculate"),
+    ("calc-remaining", "We had 410 crowns and spent 137 and 62. How much is left?", "calculate"),
+    ("file-ledger", "Open /data/harbor-ledger.txt and tell me the last entry.", "read_file"),
+    ("file-manifest", "Read /data/manifests/0312.txt.", "read_file"),
+    ("reminder-dose", "Remind me to give the boy his powder at 07:00.", "set_reminder"),
+    ("reminder-tide", "Set a reminder for forty minutes before low tide at six.", "set_reminder"),
+    ("currency-fee", "How much is 340 euros in pounds, and take off a 2% fee?", "convert_currency"),
+    ("currency-round", "Convert 75.50 CHF into JPY.", "convert_currency"),
+    ("stock-check", "Get me the current price of the ticker SHIP.", "get_stock_price"),
+    ("translate-sign", "Translate 'no berthing after dark' into Portuguese.", "translate_text"),
+    ("translate-phrase", "Translate 'the cargo was never ours' into French.", "translate_text"),
+]
+
+
+def _mem_specs(
+    seeds: list[dict[str, Any]],
+    prefix: str,
+    temperatures: list[float],
+    *,
+    max_tokens: int = 1600,
+) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+    for seed in seeds:
+        for pi, (question, expected, forbidden) in enumerate(seed["probes"], 1):
+            for temp in temperatures:
+                messages = [{"role": "system", "content": SYSTEM_MEM}]
+                for role, content in seed["turns"]:
+                    messages.append({"role": role, "content": content})
+                messages.append({"role": "user", "content": question})
+                specs.append(
+                    {
+                        "id": f"{prefix}-mem-{seed['slug']}-p{pi}-t{str(temp).replace('.', '')}",
+                        "category": "mem",
+                        "slug": seed["slug"],
+                        "messages": messages,
+                        "expected": expected,
+                        "forbidden": forbidden,
+                        "temperature": temp,
+                        "max_tokens": max_tokens,
+                    }
+                )
+    return specs
+
 
 def build_specs() -> list[dict[str, Any]]:
     specs: list[dict[str, Any]] = []
@@ -449,26 +963,30 @@ def build_specs() -> list[dict[str, Any]]:
                         "max_tokens": 1600,
                     }
                 )
-    for seed in MEM_SEEDS:
-        for pi, (question, expected, forbidden) in enumerate(seed["probes"], 1):
-            for temp in MEM_TEMPERATURES:
-                messages = [{"role": "system", "content": SYSTEM_MEM}]
-                for role, content in seed["turns"]:
-                    messages.append({"role": role, "content": content})
-                messages.append({"role": "user", "content": question})
-                specs.append(
-                    {
-                        "id": f"s5c-mem-{seed['slug']}-p{pi}-t{str(temp).replace('.', '')}",
-                        "category": "mem",
-                        "slug": seed["slug"],
-                        "messages": messages,
-                        "expected": expected,
-                        "forbidden": forbidden,
-                        "temperature": temp,
-                        "max_tokens": 1200,
-                    }
-                )
+    specs += _mem_specs(MEM_SEEDS, "s5c", MEM_TEMPERATURES, max_tokens=1200)
     return specs
+
+
+def build_specs_v2() -> list[dict[str, Any]]:
+    """第二轮：**长历史 mem + 工具调用**。RP 不再加（160 条已够锚点量）。"""
+    specs = _mem_specs(MEM_SEEDS2, "s5d", MEM_TEMPERATURES_V2)
+    for slug, user, expected in TOOL_CASES_CLAUDE:
+        specs.append(
+            {
+                "id": f"s5d-tool-{slug}",
+                "category": "tool",
+                "slug": slug,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_TOOL_CLAUDE},
+                    {"role": "user", "content": user},
+                ],
+                "expected": expected,
+                "temperature": 0.1,
+                "max_tokens": 512,
+            }
+        )
+    return specs
+
 
 
 def read_jsonl(path: pathlib.Path) -> list[dict[str, Any]]:
@@ -549,9 +1067,16 @@ def main() -> None:
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--key-path", type=pathlib.Path, default=DEFAULT_KEY_PATH)
-    parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
-    parser.add_argument("--reasoning-out", type=pathlib.Path, default=DEFAULT_REASONING_OUT)
-    parser.add_argument("--category", choices=["rp", "mem", "all"], default="all")
+    parser.add_argument("--out", type=pathlib.Path, default=None)
+    parser.add_argument("--reasoning-out", type=pathlib.Path, default=None)
+    parser.add_argument("--category", choices=["rp", "mem", "tool", "all"], default="all")
+    parser.add_argument(
+        "--round",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="1 = 200 条那批（RP + 6 轮 mem）；2 = 长历史 mem + 工具调用",
+    )
     parser.add_argument("--limit", type=int, default=0, help="0 = 不限")
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--sleep", type=float, default=0.3, help="每条之间的抖动间隔")
@@ -563,7 +1088,13 @@ def main() -> None:
     if not args.key_path.read_text(encoding="utf-8-sig").strip():
         raise SystemExit(f"key 文件是空的：{args.key_path}")
 
-    specs = build_specs()
+    specs = build_specs() if args.round == 1 else build_specs_v2()
+    if args.out is None:
+        args.out = DEFAULT_OUT if args.round == 1 else DEFAULT_OUT_V2
+    if args.reasoning_out is None:
+        args.reasoning_out = (
+            DEFAULT_REASONING_OUT if args.round == 1 else DEFAULT_REASONING_OUT_V2
+        )
     if args.category != "all":
         specs = [s for s in specs if s["category"] == args.category]
     if args.limit:

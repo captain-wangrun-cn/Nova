@@ -1,0 +1,42 @@
+{
+  "created": "2026-10-11T04:09:23.145986+00:00",
+  "raw": "data\\s5-samples\\batch2-claude-raw.jsonl",
+  "total": 60,
+  "clean": 59,
+  "pass_rate": 0.9833333333333333,
+  "by_category": {
+    "mem": {
+      "total": 40,
+      "clean": 39
+    },
+    "tool": {
+      "total": 20,
+      "clean": 20
+    }
+  },
+  "finish_reason": {
+    "stop": 60
+  },
+  "flag_counts": {
+    "mem_stale_value_mentioned": 2,
+    "mem_answer_missing": 3,
+    "mem_hallucinated": 1
+  },
+  "word_count": {
+    "min": 6,
+    "median": 13.0,
+    "max": 54
+  },
+  "total_tokens": 34978,
+  "failures": [
+    {
+      "id": "s5d-mem-watch-p2-t08",
+      "category": "mem",
+      "flags": [
+        "mem_answer_missing",
+        "mem_hallucinated"
+      ],
+      "excerpt": "She turned the brass watch over in her hand, then set it down. \"You'll need the money more than the memory where we're going,\" she said. \"But that's yours to weigh, not mine.\""
+    }
+  ]
+}

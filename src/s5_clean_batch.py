@@ -207,11 +207,11 @@ def _seed_criteria() -> dict[tuple[str, int], dict[str, Any]]:
     所以判据以**种子定义**为准，样本里那份只作留档。
     """
     try:
-        from s5_gen_claude import MEM_SEEDS
+        from s5_gen_claude import MEM_SEEDS, MEM_SEEDS2
     except ImportError:  # 单独跑清洗、没装 httpx 之类
         return {}
     out: dict[tuple[str, int], dict[str, Any]] = {}
-    for seed in MEM_SEEDS:
+    for seed in list(MEM_SEEDS) + list(MEM_SEEDS2):
         for i, probe in enumerate(seed["probes"], 1):
             question, expected, forbidden = probe
             out[(seed["slug"], i)] = {
@@ -223,7 +223,7 @@ def _seed_criteria() -> dict[tuple[str, int], dict[str, Any]]:
     return out
 
 
-_MEM_ID = re.compile(r"^s5c-mem-(?P<slug>.+?)-p(?P<probe>\d+)-t\d+$")
+_MEM_ID = re.compile(r"^s5[cd]-mem-(?P<slug>.+?)-p(?P<probe>\d+)-t\d+$")
 
 
 def resolve_criteria(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, Any]]) -> dict[str, Any]:
@@ -317,16 +317,26 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
         forbidden = criteria["forbidden"]
         # 排除**否定式**引用：「她拿的是灰大衣，不是蓝的那件」是正确的回忆，不是记错。
         negated = re.sub(
-            r"\b(?:not|isn't|wasn't|rather than|instead of|no longer)\s+\w*\s*", " ", normalized
+            r"\b(?:not|isn't|wasn't|rather than|instead of|no longer|without)\s+\w*\s*",
+            " ",
+            normalized,
         )
-        hit = [
+        forbidden_hit = [
             item
             for item in forbidden
             if normalize_for_match(str(item)) in negated
         ]
-        details["mem_forbidden_hit"] = hit
-        if hit:
-            flags.append("mem_hallucinated")
+        details["mem_forbidden_hit"] = forbidden_hit
+        # ⚠️ **只有答错时，`forbidden` 才算记错。**
+        # 实测（第二轮 60 条）：判据 `forbidden=["eight"]`，模型答
+        # `"Six. He wrote eight. You corrected it."` —— 它**先给对了答案**，再把错值
+        # 引出来否定掉。这是正确的回忆，词面匹配分不出来。
+        # 反过来，`watch-p2` 答的是「the brass watch…That's not mine to answer」，
+        # `expected` 一个没中，`forbidden=["brass"]` 命中 —— 那才是真的记混了。
+        # 所以规则定成：**答对了 → forbidden 只算软警告；答错了 + 命中 forbidden → 硬失败。**
+        if forbidden_hit:
+            flags.append("mem_hallucinated" if not hit else "mem_stale_value_mentioned")
+        details["mem_answer_ok"] = bool(hit)
         verbatim = [
             pattern
             for pattern in MEM_VERBATIM_PATTERNS
