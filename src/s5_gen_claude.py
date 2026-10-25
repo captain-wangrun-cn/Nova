@@ -900,6 +900,20 @@ MEM_SEEDS2: list[dict[str, Any]] = [
 # 这正是 D24 `docs/08-data.md:595` 点名的失败模式：「4B 学生会把'我很乐意帮您'
 # 放大成客服腔，这是最毁 RP 的失败模式」。
 # 所以这一版把禁令写到最死，并**显式点名禁止承诺句**。
+# 工具调用的 system prompt。
+#
+# ⚠️ **`--category tool` 会按 `TOOL_CASES_CLAUDE` 的 slug 自动选 prompt**（`_tool_prompt`）：
+#   - 普通样本（要调工具）→ `SYSTEM_TOOL_CLAUDE`；
+#   - `expected is None` 的 NO-CALL 样本 → `SYSTEM_TOOL_CLAUDE_NO_CALL`。
+# 第三轮首跑就是在这一点上翻车的：**只有一套 prompt，还写死了"必须回一个 tool_call 块"**，
+# 于是 8 条 NO-CALL 样本里 7 条被逼着去 `search_web`（`Tell me a joke about bad weather at sea`
+# → `<tool_call>search_web("funny joke about bad weather at sea")`）—— 那不是模型错，
+# 是把模型逼到了题面定义的"失败"上。剩下 1 条（`wx-opinion-rain`）反而没调，但写了句
+# `I'd love to help you check the weather!` 的客服腔。
+#
+# 两个 prompt 的**共同点**是那条硬规则：块外一个字都不许有。
+# 这是第二轮 D51 挖出来的失败模式（20 条里 10 条带开场白，见 `docs/08-data.md:595`
+# 「助手腔污染 —— 4B 学生会把它放大成客服腔，这是最毁 RP 的失败模式」）。
 SYSTEM_TOOL_CLAUDE = (
     "You have access to the following tools. Reply with exactly one <tool_call> block "
     "and nothing else.\n"
@@ -908,6 +922,38 @@ SYSTEM_TOOL_CLAUDE = (
     "The block contains JSON with keys `name` and `arguments`.\n"
     "Tools: " + json.dumps(TOOL_SCHEMAS)
 )
+
+SYSTEM_TOOL_CLAUDE_NO_CALL = (
+    "You have access to the following tools, but most things do not need one.\n"
+    "Call a tool ONLY if the user is asking for information or an action that one of the "
+    "tools below actually performs. If the user is asking your opinion, making conversation, "
+    "asking about something you already know, or the request is missing a required detail, "
+    "then just answer in plain text — no tool call.\n"
+    "When you do call a tool: reply with exactly one <tool_call> block and nothing else, "
+    "with no text before or after it.\n"
+    "When you answer in plain text: one or two short sentences, dry and direct. "
+    "Never apologise. Never say 'I'd be happy to', 'I'd love to', 'Sorry', 'Unfortunately', "
+    "'I'm unable to', 'Please provide', 'Would you like me to'. Never ask a follow-up "
+    "question and never invite the user to supply more information — if a detail is "
+    "missing, say plainly that it is missing and stop there. Never explain what you can "
+    "and cannot do, never mention memory, inboxes, or access, and never offer to do "
+    "something else instead. If the request cannot be met, do not explain why and do not "
+    "offer an alternative — say plainly that it cannot be met, in one clause, and stop.\n"
+    "Say what is true and stop.\n"
+    "Tools: " + json.dumps(TOOL_SCHEMAS)
+)
+
+
+def _tool_prompt(slug: str) -> str:
+    """按 slug 选 prompt：NO-CALL 样本用允许不调工具的那套。
+
+    不在 `TOOL_CASES_CLAUDE` 里的 slug（第一轮那 20 条都会有 slug，所以只可能是
+    外部传进来的）一律当作"要调工具"，保持旧行为。
+    """
+    cases = {c[0]: c[2] for c in (TOOL_CASES_V3 or TOOL_CASES_CLAUDE)}
+    if slug in cases and cases[slug] is None:
+        return SYSTEM_TOOL_CLAUDE_NO_CALL
+    return SYSTEM_TOOL_CLAUDE
 
 TOOL_CASES_CLAUDE: list[tuple[str, str, str]] = [
     ("weather-city", "I'm flying into Reykjavik tonight. What's it like there?", "get_weather"),
@@ -988,7 +1034,7 @@ def build_specs() -> list[dict[str, Any]]:
 
 
 def _tool_specs(
-    cases: list[tuple[str, str, str]], prefix: str
+    cases: list[tuple[str, str, str | None]], prefix: str
 ) -> list[dict[str, Any]]:
     return [
         {
@@ -996,7 +1042,7 @@ def _tool_specs(
             "category": "tool",
             "slug": slug,
             "messages": [
-                {"role": "system", "content": SYSTEM_TOOL_CLAUDE},
+                {"role": "system", "content": _tool_prompt(slug)},
                 {"role": "user", "content": user},
             ],
             "expected": expected,

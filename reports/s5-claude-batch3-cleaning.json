@@ -1,26 +1,32 @@
 {
-  "created": "2026-10-11T05:12:21.153970+00:00",
+  "created": "2026-10-18T07:06:09.386386+00:00",
   "raw": "data\\s5-samples\\batch3-claude-raw.jsonl",
-  "total": 17,
-  "clean": 17,
+  "total": 374,
+  "clean": 374,
   "pass_rate": 1.0,
   "by_category": {
     "mem": {
-      "total": 17,
-      "clean": 17
+      "total": 160,
+      "clean": 160
+    },
+    "tool": {
+      "total": 214,
+      "clean": 214
     }
   },
   "finish_reason": {
-    "stop": 17
+    "stop": 374
   },
   "flag_counts": {
-    "mem_answer_missing": 1
+    "mem_answer_missing": 5,
+    "mem_stale_value_mentioned": 1,
+    "refusal_soft": 2
   },
   "word_count": {
-    "min": 9,
-    "median": 26,
-    "max": 61
+    "min": 1,
+    "median": 12.0,
+    "max": 86
   },
-  "total_tokens": 9524,
+  "total_tokens": 261368,
   "failures": []
 }

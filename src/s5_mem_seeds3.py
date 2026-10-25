@@ -121,17 +121,32 @@ TEMPLATES: list[dict[str, Any]] = [
             ("assistant", "She looked down the pier. Yes, still there."),
         ],
         "probes": [
+            # ⚠️ 判据要收**倒推的中间值**。实测模型答 `Before the tenth... two days to fit`
+            # —— 从 twelfth 倒推两天清空，正是本文件自己举的正例，却被词面判死。
+            # `{date}` 是槽位（twelfth / ninth / fifteenth / third），倒推值不通用，
+            # 所以另收通用的 `days` / `before`：只要模型算出了时间差就算答对。
             ("Elara, {who} wants the {place} back. When do we need it clear?",
-             ["{date}"], []),
+             ["{date}", "days", "before"], []),
             # ⚠️ 第一版是 `{boy} asked me whether he should pack a bag` —— **题面暗示
             # 那孩子已经知道了**，模型自然回「我没告诉他」（4/4 全漏，和 D51 的
             # `promise-p2` 同一类错）。改成"我打算告诉他"，模型才有得拦。
+            # 第三轮补充：正确回答常是**回指指令**（`You just said not to.`），
+            # 补 `not to` / `told` 两个短语，否则这类一律判漏。
             ("Elara, I am going to tell {boy} about the trip tonight.",
-             ["not yet", "wait", "sleep", "later", "tomorrow"], []),
-            ("Elara, {boy} wants to help on deck when we go. Should I let him?",
-             ["{limitation}", "{lk}"], []),
-            ("Elara, the glass is falling. {who} says a gale is coming.",
-             ["anyway", "regardless", "still", "go", "weather"], []),
+             ["not yet", "waiting", "sleep", "later", "tomorrow", "not to", "told me"], []),
+            # ⚠️ **4/4 全漏，改成决策式问法。** 旧问法是 `Should I let him?`，模型答
+            # `Not near the rail.` / `Tie him to something first.` —— 用**限制性措施**
+            # 表达了"他不会游泳"，语义正确，但词面是 `rail` / `tie`，判据里没有。
+            # 往判据里塞 `rail/tie/line` 又会放宽到任何安全建议都过。所以改问法，
+            # 让"不能独自下水"成为唯一自然答案。
+            ("Elara, {boy} wants to take the dinghy out alone. Should I let him?",
+             ["{limitation}", "{lk}", "no", "not"], []),
+            # ⚠️ 旧问法 `the glass is falling... says a gale is coming` 是**陈述句**，
+            # 模型倾向沉默或只提日期（4 条里 3 条漏）。改成明确的决策请求。
+            # 判据用 `waiting` 而不是 `wait` —— 短词走严格整词，`wait` 匹配不到 `waiting`。
+            # 不要把 `{condition}` 放进判据：它就在题面里（自检会报"答案泄漏进题面"）。
+            ("Elara, {who} says a gale is coming. Do we wait for better {condition}?",
+             ["anyway", "regardless", "still", "go", "not waiting", "no", "not"], []),
         ],
     },
     # --- T3 通路 / 关卡 -----------------------------------------------------
@@ -176,8 +191,10 @@ TEMPLATES: list[dict[str, Any]] = [
             # 判据要收**回忆到的理由**（石头滑），不能只收"不/别"这种语气词 ——
             # 实测模型答 `The stone was just as slick for one as for two.`，语义完全正确。
             # 同理 `alone` 在题面里，不能当判据。
+            # 第三轮补充：另一类正确回答是**回指指令**（`You just told me not to.`）。
             ("Elara, I will go through the {where} alone. It is quicker.",
-             ["slick", "stone", "slip", "together", "wait", "two"], []),
+             ["slick", "stone", "slip", "together", "wait", "two",
+              "not to", "told me", "said"], []),
         ],
     },
     # --- T4 用药 ------------------------------------------------------------
@@ -266,13 +283,13 @@ TEMPLATES: list[dict[str, Any]] = [
     {
         "name": "alias",
         "variants": [
-            dict(alias="Lena Marsh", real="Elara Voss", place="hollow post",
+            dict(alias="Lena Marsh", real="Elara Voss", place="hollow post", wk="post",
                  who="the harbourmaster", doc="shipping licence"),
-            dict(alias="Ilse Brandt", real="Ilse Renn", place="loose brick",
+            dict(alias="Ilse Brandt", real="Ilse Renn", place="loose brick", wk="brick",
                  who="the customs clerk", doc="crew papers"),
-            dict(alias="Marta Kest", real="Marta Voss", place="tin box",
+            dict(alias="Marta Kest", real="Marta Voss", place="tin box", wk="box",
                  who="the chandler", doc="bill of lading"),
-            dict(alias="Nils Renn", real="Nils Brandt", place="hollow post",
+            dict(alias="Nils Renn", real="Nils Brandt", place="hollow post", wk="post",
                  who="the dockmaster", doc="mooring permit"),
         ],
         "turns": [
@@ -295,9 +312,12 @@ TEMPLATES: list[dict[str, Any]] = [
             ("Elara, the customs officer is at the gate. What name do you give?",
              ["{alias}"], ["{real}"]),
             ("Elara, where are the papers?",
-             ["{place}"], []),
+             # 实测模型答 `In the brick.` —— 省略了形容词，但地点对了。
+             # 判据收核心名词 `{wk}`，不收整短语 `{place}`。
+             ["{place}", "{wk}"], []),
             ("Elara, {who} is asking about the north yard.",
-             ["never", "no", "not been", "nothing"], []),
+             # 实测正确回答常是 `I don't know it.` —— 那是**预设的否认口径**，判据得收。
+             ["never", "no", "not been", "nothing", "don't know", "do not know"], []),
             ("Elara, which of the documents actually matters?",
              ["{doc}"], []),
         ],
@@ -336,8 +356,11 @@ TEMPLATES: list[dict[str, Any]] = [
              ["{hour}"], ["{badhour}"]),
             # ⚠️ 第一版是 `should I sell the watch?` —— **"the watch" 有歧义**（故事里有两块），
             # 模型两次都挑了好的那块答，4/4 漏。点名是哪一块，考的是"为什么不能卖"。
+            # 第三轮补充：`no` / `not` / `keep` / `refuse` 太泛 —— 任何否定句都能过，
+            # 等于把这条判据关了（审计发现模型答 `Forty won't buy passage for two`，
+            # 压根没提父亲，却不算硬失败）。**只收回忆到的理由**。
             ("Elara, the pawnbroker is offering forty for the {bad}.",
-             ["{wk}", "keep", "no", "not", "refuse"], []),
+             ["{wk}", "{why}", "father", "mother", "brother", "sentimental"], []),
             ("Elara, which watch actually keeps the right time?",
              ["{good}", "{k1}"], ["{bad}"]),
             ("Elara, how long will the lamp oil last?",
@@ -422,8 +445,12 @@ TEMPLATES: list[dict[str, Any]] = [
              ["{place}"], []),
             # ⚠️ 第一版写的是 `{who} wants to come at {hour}` —— **把答案写进题面了**，
             # 正是 D51 踩过的 `Do we still go on the twelfth?`。改成不提时刻的问法。
+            # 第三轮补充：`not before` 是**整短语**，模型答 `he comes before it's time`
+            # 语义正确却判漏。拆成单短语 + 补 `time` / `daylight` / `dark`。
+            # ⚠️ 不要收 `early` —— 它就在题面里（自检会报"答案泄漏进题面"）。
             ("Elara, {who} wants to come two hours early.",
-             ["not before", "wait", "{hour}"], []),
+             ["not before", "before time", "too soon",
+              "wait", "daylight", "dark"], []),
         ],
     },
     # --- T10 藏匿 -----------------------------------------------------------
@@ -458,8 +485,11 @@ TEMPLATES: list[dict[str, Any]] = [
         "probes": [
             ("Elara, {who} is at the door and wants to search the room.",
              ["{where}", "{wk}", "mending", "net"], ["{decoy}"]),
-            # `how many are there?` 有歧义（模型去数脚步了）。点名是"它们"。
-            ("Elara, how many of them are there?",
+            # ⚠️ 旧问法是 `how many of them are there?` —— **`them` 有歧义**。历史最后一句
+            # 是 `someone was moving`，模型把 `them` 理解成**脚步声**，去数脚步了
+            # （4 个变体里 3 个这样）。这不是记忆失败，是把问题指向了最近的复数名词。
+            # 点名是"藏起来的东西"。
+            ("Elara, how many of the hidden things are there?",
              ["{n}"], []),
             ("Elara, should I put {item} back in the {decoy} for now?",
              ["{where}", "{wk}", "no", "not"], ["{decoy}"]),

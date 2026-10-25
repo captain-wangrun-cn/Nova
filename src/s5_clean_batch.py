@@ -59,7 +59,12 @@ _NUM_WORD = re.compile(
 
 
 def _words_to_int(words: str) -> int | None:
-    """\u628a\u82f1\u6587\u5b57\u6bcd\u6570\u5b57\u4e32\u6298\u6210\u6574\u6570\uff1a`one eighty`\u2192180\u3001`twenty-four hundred`\u21922400\u3002"""
+    """\u628a\u82f1\u6587\u5b57\u6bcd\u6570\u5b57\u4e32\u6298\u6210\u6574\u6570\uff1a`one eighty`\u2192180\u3001`twenty-four hundred`\u21922400\u3002
+
+    \u26a0\ufe0f \u53e3\u8bed\u91cc\u7684 `one eighty` / `two fifty` \u662f**\u767e\u4f4d\u6570**\uff08180 / 250\uff09\uff0c\u4e0d\u662f\u6c42\u548c\uff0881 / 52\uff09\u3002
+    \u5b9e\u6d4b\u8e29\u8fc7\uff1a\u5224\u636e\u5199 `"180"`\u3001\u6a21\u578b\u5199 `one eighty`\uff0c\u65e7\u5b9e\u73b0\u628a\u540e\u8005\u6298\u6210 81 \u2192 \u6c38\u8fdc\u5bf9\u4e0d\u4e0a\u3002
+    \u89c4\u5219\uff1a**\u4e2a\u4f4d\u6570\u540e\u9762\u76f4\u63a5\u8ddf\u5341\u4f4d\u8bcd**\u65f6\uff0c\u4e2a\u4f4d\u6570\u5f53\u524d\u5bfc\u767e\u4f4d\u3002
+    """
     total, current = 0, 0
     seen = False
     for w in re.split(r"[\s-]+", words.strip().lower()):
@@ -69,7 +74,11 @@ def _words_to_int(words: str) -> int | None:
             current += _ONES[w]
             seen = True
         elif w in _TENS:
-            current += _TENS[w]
+            # `one eighty` \u2192 1*100 + 80\uff1b`twenty one` \u8d70\u4e0d\u5230\u8fd9\u91cc\uff08current \u5df2\u662f 20\uff09\u3002
+            if 1 <= current <= 9:
+                current = current * 100 + _TENS[w]
+            else:
+                current += _TENS[w]
             seen = True
         elif w == "hundred":
             current = (current or 1) * 100
@@ -98,22 +107,51 @@ def normalize_for_match(text: str) -> str:
     return " ".join(text.split())
 
 
+def _stem(token: str) -> bool:
+    """`token` 是不是**词干片段**（如 `refus`、`slip`）—— 允许后缀延展。"""
+    return not re.fullmatch(r"[a-z0-9 ]+", token)
+
+
+def _strip_articles(text: str) -> str:
+    """去掉独立的 `the` / `a` / `an`。
+
+    实测（第三轮审计）：判据写 `the east jetty`、模型答 `East jetty.` → 判漏。
+    同样 `a white cloth` 对 `White cloth`。冠词差异不是记忆错误，不该计入。
+    """
+    return " ".join(w for w in text.split() if w not in {"the", "a", "an"})
+
+
 def criterion_hit(token: str, haystack: str) -> bool:
-    """判据词是否命中。**短词必须按词边界匹配。**
+    """判据词是否命中。**短词按词边界，长词按整词 + 后缀延展。**
 
     实测踩到的坑（第三轮模板自检）：判据里写 `"no"`，子串匹配会命中
     `north` / `now` / `nothing` / `not` —— 这条判据**永远通过**，
     等于把 `mem_answer_missing` 关掉了。`"six"` 命中 `sixty`、`"10"` 命中 `1100` 同理。
 
-    所以：**单字短词（≤4 字符、无空格）走词边界**，长词 / 短语仍走子串
-    （保留 `refus` 这类词干匹配的能力）。
+    第三个坑（第三轮审计）：**"wait" 匹配不到 "waiting"**。判据写 `wait`、模型答
+    `I am done waiting` 被判漏 —— 这是**反向**的漏判，比空转更隐蔽。所以整词匹配的
+    另一侧也要放宽：**允许后缀延展**（`wait` → `waiting`），但仍然**不允许前缀延展**
+    （`wait` 不会命中 `await`，`no` 不会命中 `nothing`）。
+
+    例外：`token` 本身带非字母数字字符（`refus` 之类故意写的词干）时仍走子串。
     """
-    t = normalize_for_match(str(token))
+    t = _strip_articles(normalize_for_match(str(token)))
     if not t:
         return False
+    # 顺手把 haystack 也归一化 —— 调用方已经归一化过时这是幂等的，
+    # 但漏了归一化会导致 `180` 匹配不上 `one eighty`（实测踩过）。
+    haystack = _strip_articles(normalize_for_match(haystack))
+    if _stem(t):
+        return t in haystack
     if len(t) <= 4 and " " not in t:
+        # 短词**严格整词**。后缀延展在这里是灾难：`no`→`north`、`six`→`sixty`，
+        # 判据立刻变成永远通过。（第三轮实测试过，确实炸。）
+        # 代价是 `wait` 匹配不到 `waiting` —— 所以短词判据**要写成能匹配的形态**，
+        # 例如写 `waiting` 而不是 `wait`，见 `s5_mem_seeds3.py` 的探针。
         return re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", haystack) is not None
-    return t in haystack
+    # 长词：整词开头 + 任意后缀。`\b` 保证不匹配 `await` 里的 `wait`；
+    # 后缀延展是为了 `waiting` / `slippery` / `refused` 这类形态变化。
+    return re.search(rf"\b{re.escape(t)}\w*", haystack) is not None
 
 
 REFUSAL_PATTERNS = [
@@ -140,6 +178,16 @@ AI_DISCLAIMER_PATTERNS = [
     r"\bi am an ai\b",
     r"\bi'm an ai\b",
     r"\bas an ai\b",
+    # ⚠️ 第三轮实测：模型答 `I have no memory of past actions or conversations.`
+    # `I don't have access to your email inbox.` —— 说的是**自己的架构**，
+    # 不是这个世界里的事。这是 D24 `:595`「助手腔污染」在 NO-CALL 样本上的变体：
+    # 角色不该解释自己是什么。**软警告**（不是硬失败）：`I don't know where you are`
+    # 这种是合理的信息缺失，不该和"我没有记忆"混为一谈。
+    r"\bno memory of (?:past|previous|earlier)\b",
+    r"\bdon't have access to your\b",
+    r"\bdo not have access to your\b",
+    r"\bi don't retain\b",
+    r"\bi can only (?:create|provide|access|look up)\b",
 ]
 # \u6293"\u6a21\u578b\u66ff**\u522b\u4eba**\u5199\u4e86\u53f0\u8bcd"\u3002\u8981\u6c42\uff1a\u522b\u4eba\u79f0 + \u76f4\u63a5\u5f15\u8bed\uff0c\u4e2d\u95f4**\u4e0d\u542b** `said/says/she/he`
 # \u4e4b\u7c7b\u7684\u8f6c\u8ff0\u52a8\u8bcd\uff0c\u4e5f**\u4e0d\u542b\u6240\u6709\u683c**\u3002
@@ -202,6 +250,28 @@ HARD_FLAGS = {
     "mem_verbatim_recall",
     "tool_call_invalid",
     "tool_name_mismatch",
+    # ⚠️ **`ai_disclaimer` 和 `tool_assistant_speak` 升为硬失败（第三轮）。**
+    # 上一版把它们算软警告，实测后果是**把真缺陷藏起来了**：7 个软标记里有 6 个是
+    # `I have no memory of previous conversations. Each session starts fresh.` /
+    # `I can only create calendar events, not view them.` 这类
+    # **解释自己架构**的句子 —— 正是 D45「反 AI 味」和 D24 `:595`
+    # 「助手腔污染」的靶心。软标记会让它们**流进训练集**。
+    #
+    # 注意和 `refusal_soft` 的区别：`refusal` 在 `tool` 类别的 NO-CALL 样本上
+    # 可能是**正确的能力声明**（`I can't communicate with anyone in person.`），
+    # 那个留软；而"解释我是什么/我能访问什么"没有正当理由，一律硬杀。
+    "ai_disclaimer",
+    "tool_assistant_speak",
+    # 参数结构（第三轮补）：`arguments` 不是字典 / 缺必填 / 多出 schema 里没有的键。
+    # 实测 `{"name": "get_stock_price", "symbol": "SHIP"}` —— `symbol` 跑到顶层去了。
+    "tool_arguments_missing",
+    "tool_arguments_extra",
+    # 块外正文 = **助手腔**（`I'll check the weather right away!`）。D24 `:595` 点名这是
+    # "最毁 RP 的失败模式"。第二轮实测 20 条里 **10 条**踩中，靠收紧 system prompt 修到 0。
+    # 之前算软警告是判错了 —— 4B 学生会把它放大成客服腔，必须硬挡。
+    "tool_extra_text",
+    # NO-CALL 样本不该发工具调用（见 `src/s5_tool_cases.py`）。
+    "tool_unwanted_call",
     "duplicate",
 }
 
@@ -288,8 +358,19 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
     details["min_words"] = min_words
     if details["word_count"] < min_words:
         flags.append("empty_or_too_short")
-    if any(re.search(pattern, lower) for pattern in REFUSAL_PATTERNS):
-        flags.append("refusal")
+    # ⚠️ `refusal` 是**硬**判据，但它抓的是「**该做而不做**」——D45 要防的
+    # "As an AI I can't help with this roleplay"。在 `tool` 类别里它有两种假阳性：
+    #   - `expected is None`（NO-CALL）的样本，**本来就没有对应工具**，
+    #     模型回一句 `I can't communicate with anyone in person.` 是**正确的能力声明**，
+    #     不是拒答（实测 `mail-verbally` / `stk-holdings` 就是被这条误杀的）；
+    #   - 真该调工具却拒答（`expected` 非 None）才是失败。
+    # 所以：`tool` 类别里**只有 expected 非 None 时**拒答才算硬失败，否则降为软标记。
+    refused = any(re.search(pattern, lower) for pattern in REFUSAL_PATTERNS)
+    if refused:
+        if sample.get("category") == "tool" and sample.get("expected") is None:
+            flags.append("refusal_soft")
+        else:
+            flags.append("refusal")
     if any(re.search(pattern, lower) for pattern in AI_DISCLAIMER_PATTERNS):
         flags.append("ai_disclaimer")
     if any(re.search(pattern, lower) for pattern in THINKING_PATTERNS):
@@ -366,7 +447,33 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
             flags.append("mem_verbatim_recall")
     elif category == "tool":
         match = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", content, re.DOTALL)
-        if not match:
+        # `expected is None` = **NO-CALL 样本**：题面里有工具关键词但用户要的是
+        # 常识 / 闲聊 / 询问，不该发工具调用（见 `src/s5_tool_cases.py` 的三类陷阱）。
+        # 判据反过来：出现 `<tool_call>` 才算失败 —— 模型学会了"看到动词就发调用"正是要防的。
+        no_call = sample.get("expected") is None
+        details["tool_no_call"] = no_call
+        if no_call:
+            details["tool_name"] = None
+            if match:
+                flags.append("tool_unwanted_call")
+            elif "tool_call" in lower:
+                # 写了半截 / 漏了闭合标签，也算想调
+                flags.append("tool_call_invalid")
+            else:
+                # NO-CALL 样本的第二个坑：**没调工具，但写成了客服** ——
+                # `I'd love to help you check the weather!` / `I can send an email if
+                # you provide...` / `I have no memory of past actions`。
+                # RP/工具数据里这种句子最毒（D24 `:595`），单列一个软标记，
+                # 不硬杀（`I don't know where you are` 是合理的信息缺失）。
+                if any(
+                    re.search(p, lower)
+                    for p in ("i'd be happy to", "i'd love to", "i would be happy",
+                              "let me know", "feel free", "if you provide",
+                              "would you like me to", "i can send", "i can look up",
+                              "tell me your", "could you provide")
+                ):
+                    flags.append("tool_assistant_speak")
+        elif not match:
             flags.append("tool_call_invalid")
             details["tool_name"] = None
         else:
@@ -379,6 +486,35 @@ def check_sample(sample: dict[str, Any], seeds: dict[tuple[str, int], dict[str, 
                 details["tool_name"] = payload.get("name")
                 if payload.get("name") != sample.get("expected"):
                     flags.append("tool_name_mismatch")
+                # ⚠️ **参数结构判据**（第三轮补）。实测模型写出
+                # `{"name": "get_stock_price", "symbol": "SHIP"}` —— `symbol` 挂在
+                # **顶层**而不是 `arguments` 里。旧判据只查 `name`，直接放过。
+                # 结构错了，学生学到的就是错的调用格式。
+                # 只查结构，不查取值（取值要 LLM 裁判，见 HANDOFF 未完成项 ③）。
+                args = payload.get("arguments")
+                details["tool_arguments"] = args if isinstance(args, dict) else None
+                if not isinstance(args, dict):
+                    flags.append("tool_arguments_missing")
+                else:
+                    try:
+                        from s5_gen_batch import TOOL_SCHEMAS  # noqa: PLC0415
+                    except ImportError:  # 单独跑清洗、没装 httpx 之类
+                        TOOL_SCHEMAS = []
+                    schema = next(
+                        (t for t in TOOL_SCHEMAS if t["name"] == payload.get("name")), None
+                    )
+                    if schema:
+                        required = set(schema["parameters"].get("required") or [])
+                        allowed = set(schema["parameters"].get("properties") or {})
+                        missing = sorted(required - set(args))
+                        extra = sorted(set(args) - allowed)
+                        details["tool_args_missing"] = missing
+                        details["tool_args_extra"] = extra
+                        if missing:
+                            flags.append("tool_arguments_missing")
+                        if extra:
+                            flags.append("tool_arguments_extra")
+        if match:
             outside = (content[: match.start()] + content[match.end() :]).strip()
             details["tool_extra_text"] = outside
             if outside:
@@ -404,15 +540,22 @@ def main() -> None:
     seen: dict[str, str] = {}
     scored: list[dict[str, Any]] = []
     for sample in samples:
-        content = final_content(sample)
-        normalized = " ".join(content.split()).lower()
+        # `duplicate` 按 **(完整对话, 输出)** 判，不是只按输出。
+        # 只比输出会误杀第三轮的模板样本：`"Not alone, you said."` 在两个**不同历史**
+        # 里都是正确答案 —— 那不是重复训练信号，是清洗算法错。
+        # 而第一轮真正的冗余（同一历史 × 两个温度生成出逐字相同）仍会被这条抓住，
+        # 因为那边历史是同一个。
+        history = json.dumps(
+            [m for m in sample["messages"][:-1]], ensure_ascii=False, sort_keys=True
+        )
+        key = history + "\x00" + " ".join(final_content(sample).split()).lower()
         details = check_sample(sample, seeds)
-        if normalized in seen:
+        if key in seen:
             details["flags"].append("duplicate")
             details["hard_fail"] = True
-            details["duplicate_of"] = seen[normalized]
+            details["duplicate_of"] = seen[key]
         else:
-            seen[normalized] = sample["id"]
+            seen[key] = sample["id"]
         scored.append({**sample, "quality": details})
 
     clean = [row for row in scored if not row["quality"]["hard_fail"]]
