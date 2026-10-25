@@ -75,6 +75,53 @@ def summarize(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def selection_key(summary: dict[str, Any]) -> tuple[float, float, float]:
+    """按记忆行为选 checkpoint 的排序键（**越大越好**）。
+
+    D54 的教训是 loss 下降不等于行为变好，所以选择依据只能是行为评测：
+    1. `correct` 条件的 expected 命中率（主指标：给了正确记忆就该答对）；
+    2. `correct` 条件的 forbidden 命中率取负（同分时优先不挑错 —— D39 的失败形态全是挑错）；
+    3. `swap` 条件的 expected 命中率（同分时优先"换了错记忆就跟着错"，说明记忆真的被读）。
+
+    `off` 条件不进排序键：它衡量"没给记忆时的输出习惯"，与记忆行为无直接因果。
+    """
+    by_condition = summary.get("by_condition", {})
+
+    def _rate(condition: str, field: str) -> float:
+        entry = by_condition.get(condition) or {}
+        total = int(entry.get("total", 0))
+        if total <= 0:
+            return 0.0
+        return int(entry.get(field, 0)) / total
+
+    return (
+        _rate("correct", "expected_hit"),
+        -_rate("correct", "forbidden_hit"),
+        _rate("swap", "expected_hit"),
+    )
+
+
+def select_eval_subset(probes: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
+    """从探针清单里确定性、均匀地抽 k 条（保持原顺序）。
+
+    用于训练中插评测：只测一个子集控制耗时，但均匀取样能覆盖清单的不同 slug 段。
+    `k <= 0` 或清单本身不超过 k 时全量返回。
+    """
+    probes = list(probes)
+    if k <= 0 or len(probes) <= k:
+        return probes
+    if k == 1:
+        return [probes[0]]
+    seen: set[int] = set()
+    picked: list[dict[str, Any]] = []
+    for i in range(k):
+        index = round(i * (len(probes) - 1) / (k - 1))
+        if index not in seen:
+            seen.add(index)
+            picked.append(probes[index])
+    return picked
+
+
 def _load_runtime():
     os.environ.setdefault("HF_HOME", str(ROOT / ".hf-cache"))
     os.environ.setdefault("HF_HUB_OFFLINE", "1")

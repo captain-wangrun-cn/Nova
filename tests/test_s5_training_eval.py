@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from s5_data import audit_rows, is_training_eligible, split_by_group  # noqa: E402
 from s5_eval_mem import contains_all, contains_any, summarize  # noqa: E402
-from s5_train_spike import encode_sft  # noqa: E402
+from s5_train_spike import encode_sft, lr_at  # noqa: E402
 
 
 def _row(sample_id, slug, *, flags=None, category="mem", messages=None):
@@ -62,3 +65,26 @@ def test_eval_summary_and_match_helpers():
     ])
     assert report["by_condition"]["correct"]["expected_hit"] == 1
     assert report["paired_output_change_rate"] == 1.0
+
+
+def test_lr_constant_matches_legacy_behavior():
+    assert lr_at(0, total=12, base_lr=1e-4) == 1e-4
+    assert lr_at(11, total=12, base_lr=1e-4) == 1e-4
+
+
+def test_lr_cosine_warmup_ramps_then_decays():
+    assert lr_at(0, total=12, base_lr=1e-4, warmup=2, schedule="cosine") == pytest.approx(0.5e-4)
+    assert lr_at(1, total=12, base_lr=1e-4, warmup=2, schedule="cosine") == pytest.approx(1e-4)
+    mid = lr_at(6, total=12, base_lr=1e-4, warmup=2, schedule="cosine")
+    assert 0.0 < mid < 1e-4
+    assert mid == pytest.approx(1e-4 * 0.5 * (1 + math.cos(math.pi * 4 / 10)))
+    assert lr_at(12, total=12, base_lr=1e-4, warmup=2, schedule="cosine") == pytest.approx(0.0)
+
+
+def test_lr_cosine_without_warmup_starts_at_base():
+    assert lr_at(0, total=10, base_lr=1e-4, schedule="cosine") == pytest.approx(1e-4)
+
+
+def test_lr_rejects_unknown_schedule():
+    with pytest.raises(ValueError):
+        lr_at(0, total=10, base_lr=1e-4, schedule="linear")

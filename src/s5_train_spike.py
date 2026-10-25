@@ -1,9 +1,13 @@
-"""S5 训练 spike：用 5 条 API 教师英文样本，在本地 4060 上跑 10 步。
+"""S5 训练 spike：用 API 教师英文样本在本地 4060 上做小步数训练。
 
-目的不是质量，是验证：
+目的：
 - 自写 Nova 双通路前向能被反向传播（bnb 4-bit 基座冻结）；
 - 只训 `cross_blocks`（交叉注意力 + 门控 + 预测器）；
-- 峰值显存 / step 时间 / `clocks.sm`。
+- 峰值显存 / step 时间 / `clocks.sm`；
+- **少数据训练质量**（D54 之后的改动）：`--epochs` 多轮覆盖小数据集、
+  `--accum` 梯度累积、`--lr-schedule cosine` + `--lr-warmup` 缓开局大步、
+  `--eval-probes` + `--eval-every` 训练中跑 held-out 记忆行为评测并按行为
+  存 best checkpoint —— loss 下降不等于行为变好（D54），选择依据只能是行为。
 
 用法：
     & .\\.venv\\Scripts\\python.exe src\\s5_train_spike.py
@@ -13,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import random
@@ -87,6 +92,33 @@ def clock_sm() -> int | None:
         return None
 
 
+def lr_at(
+    step: int,
+    *,
+    total: int,
+    base_lr: float,
+    warmup: int = 0,
+    schedule: str = "constant",
+) -> float:
+    """第 `step` 个优化器步的学习率（纯函数；`--steps` 模式下逐步设置）。
+
+    - `constant`：恒定，与旧行为逐位一致；
+    - `cosine`：前 `warmup` 步线性升到 `base_lr`，之后余弦退火。
+      少数据 + 少步数下开局大步最容易把基座行为训坏（D54：loss 降但记忆行为变差），
+      余弦把坡修缓，且末段小步给行为评测留出"更接近基座"的候选点。
+    """
+    if schedule == "constant":
+        return base_lr
+    if schedule != "cosine":
+        raise ValueError(f"lr schedule 只支持 constant / cosine，收到 {schedule!r}")
+    warmup = max(0, int(warmup))
+    if warmup and step < warmup:
+        return base_lr * (step + 1) / warmup
+    span = max(1, int(total) - warmup)
+    progress = min(1.0, max(0.0, (step - warmup) / span))
+    return base_lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
 def encode_sft(tok, messages: list[dict], max_len: int) -> tuple[list[int], list[int]]:
     """整段对话编码；历史位置 label = -100，只训最后一条 assistant。"""
     full_text = chatfmt.render(tok, messages, add_generation_prompt=False)
@@ -119,9 +151,36 @@ def main() -> None:
     parser.add_argument("--max-len", type=int, default=0, help="0 = 不截断；截断保留 assistant 尾部")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--optim", choices=("paged_adam8bit", "adam8bit"), default="paged_adam8bit")
+    parser.add_argument(
+        "--epochs", type=int, default=0,
+        help=">0 时按 epoch 遍历全部样本（每 epoch 重洗牌），步数=ceil(epochs*N/accum)；默认 0=按 --steps",
+    )
+    parser.add_argument("--accum", type=int, default=1, help="梯度累积：一次优化器步消耗多少个样本")
+    parser.add_argument(
+        "--lr-schedule", choices=("constant", "cosine"), default="constant",
+        help="cosine：--lr-warmup 步线性升温后余弦退火（少步数训练的默认建议）",
+    )
+    parser.add_argument("--lr-warmup", type=int, default=0, help="LR 线性升温步数（含在总步数内）")
+    parser.add_argument(
+        "--eval-probes", type=pathlib.Path, default=None,
+        help="held-out 记忆探针 jsonl（s5_probe_manifest.py 产物）；训练中按行为评测",
+    )
+    parser.add_argument("--eval-every", type=int, default=0, help="每 N 个优化器步评一次；0=只在结束时评")
+    parser.add_argument("--eval-max-probes", type=int, default=8, help="每次评测均匀抽取的探针数")
+    parser.add_argument("--eval-max-len", type=int, default=2048)
+    parser.add_argument("--eval-max-new", type=int, default=32)
+    parser.add_argument(
+        "--no-eval-at-start", action="store_true",
+        help="跳过 step 0 的 base 行为评测（默认评测，用作'是否超过基座'的对照分）",
+    )
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_RESULTS)
     parser.add_argument("--ckpt", type=pathlib.Path, default=DEFAULT_CKPT)
     args = parser.parse_args()
+    if args.eval_every > 0 and not args.eval_probes:
+        parser.error("--eval-every 需要同时给 --eval-probes")
+    if args.accum < 1:
+        parser.error("--accum 必须 >= 1")
+    best_ckpt = args.ckpt.with_name(args.ckpt.stem + ".best.pt")
 
     paths = _data_paths(args)
     from s5_data import audit_rows, is_training_eligible, read_jsonl, split_by_group
@@ -199,14 +258,47 @@ def main() -> None:
     else:
         optimizer = bnb.optim.Adam8bit(trainable, lr=args.lr)
 
-    def run_step(step_idx: int) -> dict:
-        input_ids, labels = encoded[step_idx % len(encoded)]
+    # ---- 样本序列：epochs 模式每轮重洗牌；默认一次洗牌、循环取模（与旧行为一致）----
+    # D54 的问题之一：10 步只见过 10/485 个样本。`--epochs` 让小数据集被真正覆盖。
+    rng = random.Random(args.split_seed)
+    accum = max(1, args.accum)
+    if args.epochs > 0:
+        sequence: list[int] = []
+        for _epoch in range(args.epochs):
+            order = list(range(len(encoded)))
+            rng.shuffle(order)
+            sequence.extend(order)
+        total_steps = math.ceil(len(sequence) / accum)
+    else:
+        sequence = list(range(len(encoded)))
+        total_steps = args.steps
+    schedule_total = args.warmup + total_steps
+    micro = 0
+
+    def next_group() -> list[int]:
+        """下一个优化器步消耗的样本下标（序列非整除 accum 时最后一组变短）。"""
+        nonlocal micro
+        if micro >= len(sequence):
+            micro = 0
+        group = sequence[micro : micro + accum]
+        micro += len(group)
+        return group
+
+    def set_lr(step_idx: int) -> None:
+        lr = lr_at(
+            step_idx,
+            total=schedule_total,
+            base_lr=args.lr,
+            warmup=args.lr_warmup,
+            schedule=args.lr_schedule,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+    def micro_backward(sample_idx: int, group_size: int) -> dict:
+        input_ids, labels = encoded[sample_idx]
         ids = torch.tensor([input_ids], device="cuda")
         targets = torch.tensor([labels], device="cuda")
-        torch.cuda.reset_peak_memory_stats()
-        optimizer.zero_grad(set_to_none=True)
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
         logits = nova(
             input_ids=ids,
             cross_mode="predictive",
@@ -217,7 +309,17 @@ def main() -> None:
             targets[:, 1:].reshape(-1),
             ignore_index=-100,
         )
-        loss.backward()
+        (loss / group_size).backward()
+        return {"sample": samples[sample_idx]["id"], "seq_len": len(input_ids), "loss": loss.item()}
+
+    def run_step(step_idx: int) -> dict:
+        idxs = next_group()
+        set_lr(step_idx)
+        optimizer.zero_grad(set_to_none=True)
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        micros = [micro_backward(i, len(idxs)) for i in idxs]
         grad_norm = torch.nn.utils.clip_grad_norm_(trainable, args.grad_clip)
         optimizer.step()
         torch.cuda.synchronize()
@@ -226,9 +328,10 @@ def main() -> None:
         base_grads = sum(p.grad is not None for p in nova.parameters() if not p.requires_grad)
         return {
             "step": step_idx,
-            "sample": samples[step_idx % len(samples)]["id"],
-            "seq_len": len(input_ids),
-            "loss": loss.item(),
+            "sample": micros[0]["sample"],
+            "samples": [m["sample"] for m in micros],
+            "seq_len": max(m["seq_len"] for m in micros),
+            "loss": sum(m["loss"] for m in micros) / len(micros),
             "grad_norm": float(grad_norm),
             "step_s": step_s,
             "clock_sm": clock,
@@ -237,6 +340,84 @@ def main() -> None:
             "grad_none": sum(p.grad is None for p in trainable),
             "base_grads": base_grads,
         }
+
+    def build_ckpt(step: int) -> dict:
+        return {
+            "cross_blocks": nova.model.cross_blocks.state_dict(),
+            "step": step,
+            "model": "Qwen/Qwen3-VL-4B-Instruct",
+            "config": {
+                "cross_mode": "predictive",
+                "gradient_checkpointing": True,
+                "lr": args.lr,
+                "lr_schedule": args.lr_schedule,
+                "lr_warmup": args.lr_warmup,
+                "epochs": args.epochs,
+                "accum": accum,
+                "trainable": "cross_blocks",
+                "source_files": [str(path) for path in paths],
+                "split_seed": args.split_seed,
+                "holdout_fraction": args.holdout_fraction,
+                "train_ids": split_manifest["train_ids"],
+                "holdout_ids": split_manifest["holdout_ids"],
+                "excluded_train_ids": split_manifest["excluded_train_ids"],
+            },
+        }
+
+    # ---- 训练中行为评测（D54：选择依据只能是行为，不能是 loss）----
+    eval_rows: list[dict] = []
+    eval_subset: list[dict] = []
+    base_key: tuple[float, float, float] | None = None
+    best: tuple[tuple[float, float, float], int] | None = None
+    if args.eval_probes:
+        from s5_eval_mem import (
+            load_jsonl,
+            run_probe,
+            selection_key,
+            select_eval_subset,
+            summarize,
+        )
+
+        probes_all = load_jsonl(args.eval_probes)
+        eval_subset = select_eval_subset(probes_all, args.eval_max_probes)
+        print(f"eval_probes={len(probes_all)} subset={len(eval_subset)}")
+
+        def behavior_eval(step: int) -> tuple[dict, tuple[float, float, float]]:
+            # 先释放已消费的梯度再评测；评测在 inference_mode 里跑，结束后空 cache。
+            optimizer.zero_grad(set_to_none=True)
+            was_training = nova.training
+            nova.eval()
+            rows: list[dict] = []
+            try:
+                for probe in eval_subset:
+                    conditions = ["off"]
+                    if probe.get("memory_messages"):
+                        conditions.append("correct")
+                        if len(probe["memory_messages"]) > 1:
+                            conditions.append("swap")
+                    for condition in conditions:
+                        rows.append(
+                            run_probe(
+                                nova, tok, probe, condition,
+                                args.eval_max_len, args.eval_max_new,
+                            )
+                        )
+            finally:
+                if was_training:
+                    nova.train()
+                torch.cuda.empty_cache()
+            summary = summarize(rows)
+            return summary, selection_key(summary)
+
+        if not args.no_eval_at_start:
+            summary, base_key = behavior_eval(0)
+            eval_rows.append(
+                {"step": 0, "arm": "base", "key": list(base_key), "summary": summary})
+            correct = summary["by_condition"].get("correct", {})
+            print(
+                f"[eval base] correct {correct.get('expected_hit', 0)}/{correct.get('total', 0)} "
+                f"key={tuple(round(k, 4) for k in base_key)}"
+            )
 
     warmup_records: list[dict] = []
     for i in range(args.warmup):
@@ -248,37 +429,39 @@ def main() -> None:
         )
 
     records: list[dict] = []
-    for i in range(args.steps):
-        rec = run_step(args.warmup + i)
+    for i in range(total_steps):
+        global_step = args.warmup + i
+        rec = run_step(global_step)
         records.append(rec)
         print(
-            f"[step {i + 1}/{args.steps}] {rec['sample']} seq={rec['seq_len']} "
+            f"[step {i + 1}/{total_steps}] {rec['sample']} seq={rec['seq_len']} "
             f"loss={rec['loss']:.4f} grad={rec['grad_norm']:.3f} "
             f"step={rec['step_s']:.2f}s clock={rec['clock_sm']}MHz "
             f"peak={rec['peak_alloc_gib']:.2f}GiB"
         )
+        run_eval = bool(eval_subset) and (
+            i == total_steps - 1
+            or (args.eval_every > 0 and (i + 1) % args.eval_every == 0)
+        )
+        if run_eval:
+            summary, key = behavior_eval(global_step)
+            eval_rows.append(
+                {"step": global_step, "arm": "trained", "key": list(key), "summary": summary})
+            if best is None or key > best[0]:
+                best = (key, global_step)
+                payload = build_ckpt(global_step)
+                payload["behavior"] = {"step": global_step, "key": list(key), "summary": summary}
+                best_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(payload, best_ckpt)
+                correct = summary["by_condition"].get("correct", {})
+                print(
+                    f"[eval {global_step}] correct {correct.get('expected_hit', 0)}/"
+                    f"{correct.get('total', 0)} key={tuple(round(k, 4) for k in key)} "
+                    f"-> best {best_ckpt.name}"
+                )
 
     args.ckpt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "cross_blocks": nova.model.cross_blocks.state_dict(),
-            "step": args.steps,
-            "model": "Qwen/Qwen3-VL-4B-Instruct",
-            "config": {
-                "cross_mode": "predictive",
-                "gradient_checkpointing": True,
-                "lr": args.lr,
-                "trainable": "cross_blocks",
-                "source_files": [str(path) for path in paths],
-                "split_seed": args.split_seed,
-                "holdout_fraction": args.holdout_fraction,
-                "train_ids": split_manifest["train_ids"],
-                "holdout_ids": split_manifest["holdout_ids"],
-                "excluded_train_ids": split_manifest["excluded_train_ids"],
-            },
-        },
-        args.ckpt,
-    )
+    torch.save(build_ckpt(args.warmup + total_steps), args.ckpt)
     print(f"checkpoint={args.ckpt}")
 
     step_times = [r["step_s"] for r in records]
@@ -291,8 +474,13 @@ def main() -> None:
         "split": split_manifest,
         "config": {
             "steps": args.steps,
+            "total_steps": total_steps,
             "warmup": args.warmup,
             "lr": args.lr,
+            "lr_schedule": args.lr_schedule,
+            "lr_warmup": args.lr_warmup,
+            "epochs": args.epochs,
+            "accum": accum,
             "max_len": args.max_len,
             "grad_clip": args.grad_clip,
             "optim": args.optim,
@@ -300,10 +488,20 @@ def main() -> None:
             "gradient_checkpointing": True,
             "quant": "4bit",
             "norm_impl": "exact",
+            "eval_probes": str(args.eval_probes) if args.eval_probes else None,
+            "eval_every": args.eval_every,
+            "eval_max_probes": args.eval_max_probes,
         },
         "trainable_params": n_trainable,
         "warmup": warmup_records,
         "records": records,
+        "behavior_evals": eval_rows,
+        "selection": {
+            "base_key": list(base_key) if base_key is not None else None,
+            "best": {"step": best[1], "key": list(best[0])} if best else None,
+            "beats_base": bool(best and base_key is not None and best[0] > base_key),
+        },
+        "best_checkpoint": str(best_ckpt) if best else None,
         "summary": {
             "loss_first": records[0]["loss"],
             "loss_last": records[-1]["loss"],
