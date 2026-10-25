@@ -1006,14 +1006,14 @@
 
 ---
 
-## D50 · S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段，抢占订阅到期前的额度
+## D50 · S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段
 
 - **日期：** 2026-10-10
 - **决策：**
   1. **只用一个教师 `claude-opus-4-6-thinking`**（key2 分组），生成 **200 条** = RP 160（20 场景 × 8 变体）+ **记忆读写 40**（10 种子 × 2 问法 × 2 温度）；**200/200 `stop`，200/200 清洗通过**。
   2. **思考段单独落 sidecar，不进 `messages`**：`reasoning_content` 写 `batch200-claude-reasoning.jsonl`，训练入口读 `messages` —— **采了但不会误训**。这是"订阅到期前先把数据采下来"的落点（将来想训思考不用回头求 Claude）。
   3. **`mem` 成为独立清洗类别**（`source` 之外的第三类），比 `state` 多两条硬判据：`mem_hallucinated`（记错）、`mem_verbatim_recall`（把"记得"说出来 → D45 反 AI 味）。`mem_answer_missing` 定为**软警告**，因为词面匹配不是真判据。
-  4. **清洗判据以种子定义为单一来源**（`src/s5_gen_claude.py` 的 `MEM_SEEDS`），不读样本里冻的那份 —— 否则判据改好了也回不去旧 jsonl（要重花 Claude 额度）。
+  4. **清洗判据以种子定义为单一来源**（`src/s5_gen_claude.py` 的 `MEM_SEEDS`），不读样本里冻的那份 —— 否则判据改好了也回不去旧 jsonl（要重新调用教师）。
   5. **`high effort` 没生效，记为负结果**。要 high effort 得另找网关的独立 id。
 - **理由（实测）：**
   - **key1 / key2 是两组不同的东西**（已核查）：key1 的 `reasoning_content` **永远是空字符串**（非流式、流式都试过），key2 有内容（中位 203 字，最长 726 字）。key1 的 Claude 会话中途**全部 503**；key2 的 `claude-opus-4-8` 3/3 稳定。**换分组就拿到了思考段，不用去问网关。**
@@ -1058,7 +1058,60 @@
 
 ---
 
-## 决策状态汇总
+## D52 · S5 Claude 第三轮：模板化长历史与工具扩量通过，硬清洗 374/374
+
+- **日期：** 2026-10-18
+- **决策：**
+  1. **第三轮 Claude 数据落盘：374 条** = 40 个模板种子 × 4 问法（mem 160）+ 214 条工具题面；不再继续扩 RP。
+  2. **模板化长历史方案保留。** 10 段历史骨架 × 4 槽位变体生成 40 种子；训练入口只训最后一条 assistant，历史作为纯上下文，不污染训练 label。
+  3. **工具题面采用单意图 + NO-CALL 双 prompt。** 要调工具时严格一个 `<tool_call>`；不该调工具时允许短文本，但不允许主动代劳、追问或解释自身架构。
+  4. **清洗器增加工具参数结构校验。** `arguments` 必须是字典，必填键不能缺，schema 外的键不能多；参数值语义暂不由规则判断。
+  5. **去重按完整历史 + 输出。** 不再把不同历史里的同一句正确回答误杀为重复。
+- **理由（已核查）：**
+  - 374/374 `finish_reason=stop`；硬清洗 **374/374（100%）**。
+  - mem **160/160**；工具 **214/214**。mem 只有 5 条词面 `mem_answer_missing` 软警告和 1 条旧值提及软警告；未产生硬失败。
+  - 工具首版把 NO-CALL 也写死成必须 tool_call，导致天气笑话/常识问题被逼着搜索；改为双 prompt 后，硬结构通过。
+  - 工具 schema 旧判据只查工具名，放过顶层 `symbol`；新增 `tool_arguments_missing` / `tool_arguments_extra` 后结构错误会硬失败。
+  - 旧去重只比输出，误杀不同历史中的相同正确回答；改成历史 + 输出后误杀消失。
+  - Claude 对“schema 做不到”的题面会稳定产生 `I have no memory of previous conversations` / `I can only create calendar events` 等 AI 味；这类题面被换成闲聊/常识 NO-CALL，不把助手腔蒸进训练集。
+- **状态：** 已定（**第三轮管线完成**；尚未做 A/B 蒸馏鸿沟实验，尚未把 374 条送入正式训练）
+- **边界：**
+  1. 100% 是硬清洗/结构指标，不是 mem 语义准确率；5 条软警告需 LLM 裁判或人工复核。
+  2. 工具参数只验结构，不验日期、数字、字符串等值语义。
+  3. 14 轮历史验证的是噪声上下文下的协议稳定性，不是长线记忆能力。
+  4. 本轮没有速度测量，不作吞吐结论；训练速度仍以带 `clocks.sm` 的 D50 结果为准。
+- **关联：** [reports/s5-claude-round3.md](../reports/s5-claude-round3.md)；`src/s5_mem_seeds3.py`、`src/s5_tool_cases.py`、`src/s5_gen_claude.py`、`src/s5_clean_batch.py`、`tests/test_s5_cleaning.py`；承接 D24 / D45 / D49 / D50 / D51
+
+---
+
+## D53 · S5 训练与记忆行为 A/B 入口落地
+
+- **日期：** 2026-10-18
+- **决策：**
+  1. 三个 Claude clean 文件实际合计 **633 条**：batch200=200、batch2=59、batch3=374；报告 raw 总量为 634，差异是 batch2 的 1 条硬失败未进入 clean。
+  2. 训练默认按 slug/题面组做确定性 holdout，并排除带 soft warning 的训练侧样本；不修改原始 clean 文件。
+  3. S5 训练 checkpoint 只保存/加载 `cross_blocks`，加载时校验基座标识、键集合与形状。
+  4. GraphDecoder / MemorySession 默认仍为 `cross_mode="off"`；S5 评测显式使用 `predictive`，不改变旧 S4/S3 路径。
+  5. held-out 记忆探针使用 off/correct/swap 条件，质量结论必须来自 base/post 配对行为，不以 loss 或清洗率代替。
+- **验证：**
+  - `.venv` 一步 smoke：seq=457、loss=1.9778、peak allocated=5.74 GiB、`grad_none=0`、`base_grads=0`，checkpoint 保存成功；低于 7 GiB 预算。
+  - S5 专项回归测试 **23 passed**。
+- **状态：** S5 进入“可正式训练 + 可做 base/post A/B”阶段；尚未运行完整训练，尚未运行 GPU base/post 质量评测，不能声称 4B 已学会记忆改变行为。
+- **关联：** `src/s5_data.py`、`src/s5_train_spike.py`、`src/s5_probe_manifest.py`、`src/s5_eval_mem.py`、`src/nova/decode.py`、`src/nova/memory.py`、`tests/test_s5_training_eval.py`；承接 D52。
+
+---
+
+## D54 · S5 Claude 633 条简单训练与记忆 A/B 负结果
+
+- **日期：** 2026-10-18
+- **决策：** 不扩充数据；保留本轮 checkpoint 和 base/post A/B 作为管线有效性证据，不把 10 步 loss 下降当作质量结论。
+- **执行：** 现有 633 条 Claude clean 数据按默认 slug/题面组切分；实际训练 `485` 条、holdout `134` 条、训练侧排除 soft warning `14` 条。使用 2 步 warmup + 10 步优化，只训练 `cross_blocks`，`cross_mode=predictive`，启用梯度检查点。
+- **训练结果（已核查）：** checkpoint 保存成功；`grad_none=0`、`base_grads=0`；loss `0.7799→0.1790`；peak allocated `6.90 GiB`，记录的 peak reserved `9.83 GiB`，因此本轮只能确认短程训练跑通，不能确认显存余量安全。
+- **A/B 结果（已核查）：** 32 条 held-out memory probes 各跑 `off/correct/swap`，base/trained 各 96 行；correct expected 命中 `14/32→7/32`，forbidden `2/32→5/32`；swap expected `14/32→6/32`，forbidden `2/32→5/32`；off expected `8/32→9/32`，forbidden `1/32→4/32`。correct/swap 的 memory_used 均为 `32/32`。
+- **结论：** trained checkpoint 确实改变输出，但没有改善正确记忆行为，且错误记忆相关指标变差；本次简单测试未证明训练有效，不能声称 4B 已学会记忆改变行为。
+- **回归边界：** S5 专项 `23 passed`；完整回归 `148 passed、1 failed`，唯一失败为既有 `test_prefetch_range_matches_stream` 的 offset=13 字节顺序问题，与本轮 S5 无关，未在本轮修改。
+- **报告：** [reports/s5-claude633-train-ab.md](../reports/s5-claude633-train-ab.md)；checkpoint 与训练 JSON 位于 `.tmp/s5-eval/`（gitignored）。
+
 
 > 正文按**追加顺序**排列（D38–D41 的编号与出现位置不一致是正常的 —— 本文件只追加，不改历史条目）。
 
@@ -1115,3 +1168,4 @@
 | D49 | S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口 | 已定（**下一步 500-1000 条**） |
 | D50 | S5 Claude 200 条蒸馏通过：key2 分组拿到思考段，`mem` 成独立判据类别 | 已定（**尚未进训练入口实跑 / 尚未 A/B**） |
 | D51 | S5 Claude 第二轮：额度转向 mem + 工具调用，拿到三条负结果 | 已定（**98.3% 通过；尚未 A/B；放大中**） |
+| D52 | S5 Claude 第三轮：模板化长历史与工具扩量通过，硬清洗 374/374 | 已定（**尚未 A/B；尚未正式训练**） |

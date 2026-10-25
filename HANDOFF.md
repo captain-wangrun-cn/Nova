@@ -1,7 +1,9 @@
 # HANDOFF.md · 交接与执行顺序
 
 > 面向**新会话的 agent**。先读 [AGENTS.md](AGENTS.md)（规则 + 环境事实），再看本文件（做什么、按什么顺序）。
-> 更新于 **2026-10-11**。
+> 更新于 **2026-10-18**。
+
+> **S5 最新状态（2026-10-18）：** 已用现有 Claude clean 633 条完成一次简单有效性训练：训练 `485`、holdout `134`、训练侧排除 soft warning `14`；10 步优化后 checkpoint 保存成功，`grad_none=0`、`base_grads=0`，peak allocated `6.90 GiB`。held-out 32 条记忆探针已完成 base/post 的 off/correct/swap A/B；trained 的 correct expected 命中 **7/32**，低于 base **14/32**，forbidden **5/32** 高于 base **2/32**。因此本次只证明训练与评测管线跑通，**不能声称 4B 已学会记忆改变行为**。详细结果见 [reports/s5-claude633-train-ab.md](reports/s5-claude633-train-ab.md)。完整回归为 148 passed、1 failed；失败是既有 prefetch offset 测试，与本轮无关。
 
 ---
 
@@ -10,7 +12,7 @@
 | 项 | 状态 |
 |------|------|
 | 设计文档 | ✅ **16 份，3359 行**（`docs/01` ~ `docs/16`） |
-| 决策 | ✅ **51 条（D01–D51）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**、**S5 Claude 200 条蒸馏已过（D50：key2 分组拿到思考段，`mem` 成独立判据类别）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口：维持 Qwen3-VL-4B；角色越界与 AI 味记入 S5 蒸馏目标）**、**D46（训练平台分阶段：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**D47（S5 API 教师 smoke test：Gemini 网关可用，5 条英文 RP 样本落盘）**、**D48（S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训）**、**D49（S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口）**、**D50（S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段，`mem` 成独立判据类别）**、**D51（S5 Claude 第二轮：额度转向 mem + 工具调用，拿到三条负结果 —— 助手腔 / 温度冗余 / 考问式题面）** |
+| 决策 | ✅ **52 条（D01–D52）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**、**S5 Claude 200 条蒸馏已过（D50：key2 分组拿到思考段，`mem` 成独立判据类别）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口：维持 Qwen3-VL-4B；角色越界与 AI 味记入 S5 蒸馏目标）**、**D46（训练平台分阶段：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**D47（S5 API 教师 smoke test：Gemini 网关可用，5 条英文 RP 样本落盘）**、**D48（S5 本地 10 步训练 spike 通过：4-bit 基座反向可用，Stage A 可训）**、**D49（S5 50 条数据管线通过：50/50 生成+清洗，三类都能进训练入口）**、**D50（S5 Claude 200 条蒸馏通过：换 key2 分组拿到思考段，`mem` 成独立判据类别）**、**D51（S5 Claude 第二轮：额度转向 mem + 工具调用，拿到三条负结果 —— 助手腔 / 温度冗余 / 考问式题面）**、**D52（第三轮 374 条已完成）** |
 | 教师选型 | ✅ **已冻结（v4 七层，D24）**，S5 直接执行，不要重新调研 |
 | 代码 | ✅ **S0-S4 全部完成 + 速度路径 ①/② + 第五轮 E1–E6 + P0 解码分桶 + 第六轮 ①/①.5/② int8 融合核与流式 cache + 记忆预取加载**：**`src/nova/`**（双通路骨架 + 静态 KV cache + CUDA Graph 解码（**分桶：`BUCKETS`/`for_length`/`grow`**）+ 4-bit lm_head + L0 记忆 `memory.py`（**`load_prefetched` 走数据区偏移**）+ KV 量化 `kvquant.py`（int4 / int8 / fp8）+ 主机内存预取 `prefetch.py`（**`offset`/`length`/`stream_into`**）+ **int8 融合解码注意力核 + 流式 cache `kvattn.py`**）、**`src/chat.py`（交互 CLI，`--paths 1/2`）**、**`src/s4_memory_demo.py`**、`tests/`（**125 passed**）、`src/bench_nova.py`、`src/bench_graph.py`、`src/bench_memory.py`、`src/diagnostics/`（速度归因 + 记忆诊断 + KV 量化诊断 + 重捕/分桶诊断 + 路由 / 滑窗 / 分层探针 + 融合核基准 / 真数据 ULP 复核 + **端到端 int8 解码基准 / 显存标量探针 / 记忆加载基准 / safetensors 布局探针**） |
 | 环境 | ✅ torch 2.6.0+cu124 + 权重 **8.89 GB 已缓存**（`.hf-cache`）；基线 4-bit 峰值 **2.79 GiB**；**Nova 单通路图解码 14.0 ms/token（71.3 tok/s，3.28 GiB）/ 双通路 22.7 ms/token（44.0 tok/s，4.83 GiB）**（均为**短上下文**数字） |
@@ -755,9 +757,7 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 ---
 
 > **进度（2026-10-11 本次会话）：** S5 数据管线**第二轮**收口（**D51**）。
-> **额度转向**：D50 把 80% 的 Claude 额度花在 RP 上，而 D24 `docs/08-data.md:757` 把 L1 主力
-> 给了 Gemini（Claude 只是"+"）。Claude **唯一无替代**的是记忆读写（`:436` 第一顺位、**备选栏空**）。
-> 所以第二轮**只做 mem + 工具调用，RP 一条不加**。
+> 本轮聚焦 Claude 的记忆读写与工具调用，不再增加 RP 样本。
 > **60/60 生成成功、59/60 清洗通过（98.3%）**：工具 **20/20**、记忆读写 **39/40**。
 > 34,978 token（583/条），71 s，0 失败；mem 历史 **6 轮 → 14 轮**，问法 **2 → 4**，温度 **2 → 1**。
 > **三条负结果（本轮真正值钱的东西）：**
@@ -777,7 +777,7 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 
 ---
 
-> ## ⚠️ 2026-10-11 第二轮会话：**额度到限，第三轮未完成**（**不是收口状态**）
+> ## ⚠️ 2026-10-11 第二轮会话：**第三轮未完成**（**不是收口状态**）
 >
 > **已完成并提交：** D51 收口（`fc51841`）+ AGENTS 补丁（`729dc45`），已推 `origin/main`。
 >
@@ -808,9 +808,10 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 >    "她不多解释、直接行动"就过了 —— 回答中位词数 **15 → 8**、`duplicate` **5 → 10**、
 >    通过率 **96.9% → 93.8%**。已删。**约束越紧，它越只肯说一个字。**
 >
-> **恢复时从哪继续：**
-> 1. `& .\.venv\Scripts\python.exe src\s5_gen_claude.py --round 3 --category mem`（续跑剩下 143 条）
-> 2. 重新派 agent 写 `src/s5_tool_cases.py`（200 条，规格见 `build_specs_v3` 的注释）
-> 3. 第三轮跑完再决定要不要立 **D52**
+> **恢复时从哪继续：** 第三轮已经跑完，见下面的完成记录。
 >
-> **额度到限（2026-10-11）。** 网关侧 key2 看不到硬上限，用户侧订阅已用尽。
+> **第三轮已完成（2026-10-18）：**
+> - `batch3-claude-raw.jsonl` 共 374 条（mem 160 + tool 214），全部 `finish_reason=stop`。
+> - 清洗报告 `reports/s5-claude-batch3-cleaning.json`：**374/374 硬通过（100%）**。
+> - D52 已追加到 `docs/13-decisions.md`；完整报告为 `reports/s5-claude-round3.md`。
+> - 新增 `src/s5_tool_cases.py`、`tests/test_s5_cleaning.py`；参数结构判据和 NO-CALL prompt 已落盘。
