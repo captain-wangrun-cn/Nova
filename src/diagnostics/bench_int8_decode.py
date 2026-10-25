@@ -58,12 +58,12 @@ def clock_sm() -> str:
         return "?"
 
 
-def measure(nova, quant: str, prompt_len: int, reps: int, warmup: int) -> dict:
+def measure(nova, quant: str, prompt_len: int, reps: int, warmup: int, prefill_chunk: int = 0) -> dict:
     """建一个解码器 → prefill → capture → 量 reps 步。返回延迟与显存。"""
     max_len = bucket_for(prompt_len + reps + 16)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    dec = GraphDecoder(nova, max_len=max_len, quant=quant)
+    dec = GraphDecoder(nova, max_len=max_len, quant=quant, prefill_chunk=prefill_chunk)
     ids = torch.randint(0, 1000, (1, prompt_len), device="cuda")
     t0 = time.perf_counter()
     dec.prefill(ids)
@@ -80,6 +80,7 @@ def measure(nova, quant: str, prompt_len: int, reps: int, warmup: int) -> dict:
     peak = torch.cuda.max_memory_allocated() / 1024 ** 3
     out = {
         "quant": quant,
+        "prefill_chunk": prefill_chunk,
         "max_len": max_len,
         "ms_per_token": dt / reps * 1000,
         "tok_s": reps / dt,
@@ -100,6 +101,10 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=30)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--quants", nargs="+", default=["off", "int8"])
+    ap.add_argument(
+        "--prefill-chunk", type=int, nargs="+", default=[0],
+        help="int8 分块 prefill 的块大小（64 的倍数）；0 = 整段（旧行为）。可给多个对比",
+    )
     args = ap.parse_args()
 
     nova, _, _ = load_nova(norm_impl="exact")
@@ -107,27 +112,37 @@ def main() -> int:
     rows = []
     for prompt_len in args.lens:
         for quant in args.quants:
-            try:
-                r = measure(nova, quant, prompt_len, args.reps, args.warmup)
-            except Exception as exc:  # noqa: BLE001
-                print(f"L={prompt_len} {quant}: 失败 —— {type(exc).__name__}: {exc}")
-                continue
-            r["prompt_len"] = prompt_len
-            rows.append(r)
-            print(f"L={prompt_len:5d} {quant:5s} max_len={r['max_len']:5d} "
-                  f"{r['ms_per_token']:7.3f} ms/token  {r['tok_s']:6.2f} tok/s  "
-                  f"峰值 {r['peak_gib']:.2f} GiB  KV {r['kv_mib']:.0f} MiB  "
-                  f"prefill {r['prefill_s']:.2f}s  clocks.sm {r['clocks_sm']}")
+            for chunk in args.prefill_chunk:
+                try:
+                    r = measure(nova, quant, prompt_len, args.reps, args.warmup, chunk)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"L={prompt_len} {quant} chunk={chunk}: 失败 —— "
+                          f"{type(exc).__name__}: {exc}")
+                    continue
+                r["prompt_len"] = prompt_len
+                rows.append(r)
+                print(f"L={prompt_len:5d} {quant:5s} chunk={chunk:5d} max_len={r['max_len']:5d} "
+                      f"{r['ms_per_token']:7.3f} ms/token  {r['tok_s']:6.2f} tok/s  "
+                      f"峰值 {r['peak_gib']:.2f} GiB  KV {r['kv_mib']:.0f} MiB  "
+                      f"prefill {r['prefill_s']:.2f}s  clocks.sm {r['clocks_sm']}")
 
-    print("\n=== 汇总（同长度下 int8 相对 fp16）===")
+    print("\n=== 汇总（同长度下 int8 相对 fp16，chunk=0 为整段旧行为）===")
     for prompt_len in args.lens:
-        got = {r["quant"]: r for r in rows if r["prompt_len"] == prompt_len}
-        if "off" not in got or "int8" not in got:
+        got = {(r["quant"], r["prefill_chunk"]): r
+               for r in rows if r["prompt_len"] == prompt_len}
+        if ("off", 0) not in got:
             continue
-        a, b = got["off"], got["int8"]
-        print(f"L={prompt_len:5d}  速度 {a['ms_per_token']/b['ms_per_token']:.2f}x  "
-              f"KV 常驻 {b['kv_mib']/a['kv_mib']:.3f}x  "
-              f"（{a['clocks_sm']} / {b['clocks_sm']}）")
+        a = got[("off", 0)]
+        for quant in args.quants:
+            for chunk in args.prefill_chunk:
+                key = (quant, chunk)
+                if quant != "int8" or key not in got:
+                    continue
+                b = got[key]
+                print(f"L={prompt_len:5d} chunk={chunk:5d}  速度 "
+                      f"{a['ms_per_token']/b['ms_per_token']:.2f}x  "
+                      f"KV 常驻 {b['kv_mib']/a['kv_mib']:.3f}x  "
+                      f"（{a['clocks_sm']} / {b['clocks_sm']}）")
     return 0
 
 
