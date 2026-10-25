@@ -627,6 +627,8 @@ class KVInt8Cache:
 
         # prefill 用的 fp16 暂存区（`begin_prefill` 建、`finish_prefill` 释放）
         self.staging: Any = None
+        # 分块 prefill：0 = 整段（旧行为）；>0 = 每块 token 数（begin_prefill 里设置）
+        self._chunk = 0
 
     # ---- 与 StaticKVCache 对齐的接口 ----
 
@@ -639,31 +641,57 @@ class KVInt8Cache:
         self._written.zero_()
         self._qlen.zero_()
         self._pg.zero_()
+        self._chunk = 0
         if self.staging is not None:
             self.staging.reset()
 
     # ---- prefill：fp16 暂存区 ----
 
-    def begin_prefill(self, total_len: int) -> None:
+    def begin_prefill(self, total_len: int, chunk: int = 0, base: int = 0) -> None:
         """prefill 开始前：按**实际会被写入的 token 数**建 fp16 暂存区。
 
         不按 `max_len` 分配 —— `max_len=8192` 的整段暂存区 = 2.7 GiB，8GB 卡上不能这么花。
+
+        `chunk > 0` 且小于实际写入量时进入**分块模式**：暂存区只装当前块（大小 = chunk，
+        取分块列表的最大值即可 —— 最后一块允许带 `n % group` 的余量），
+        每块结束由 `finish_chunk` 量化掉，前面块走"反量化 + 拼接"（`attend_prefill`）。
+        这是 8K prefill 的显存修法（HANDOFF 六·补十二 ①）：8192 的整段暂存区 1.2 GiB
+        变成每块 ~150 MiB。要求 `base` 是 `group` 的倍数；**块起点**也必须是 `group`
+        的倍数（由 `decode.prefill` 的分块规则保证）—— 组边界不跨块时，分块量化与
+        整段量化**逐位一致**（量化按组归约）。
         """
         from .cache import StaticKVCache
 
         total_len = int(total_len)
         if total_len <= 0 or total_len > self.max_len:
             raise ValueError(f"prefill 长度 {total_len} 超出 (0, {self.max_len}]")
+        chunk = int(chunk)
+        base = int(base)
+        if chunk:
+            if base % self.group:
+                raise ValueError(
+                    f"分块 prefill 要求 base 是 group={self.group} 的倍数，收到 base={base}"
+                )
+            if chunk >= total_len - base:
+                chunk = 0  # 一块装得下，退回整段模式
+        self._chunk = chunk
+        # 非分块模式：暂存区按**绝对位置**索引（token i 在槽 i），必须给 full total_len；
+        # 分块模式：暂存区只装当前块，按块内相对位置索引。
+        staging_len = chunk if chunk else total_len
         self.staging = StaticKVCache(
             num_slots=self.num_slots, num_kv_heads=self.num_kv_heads, head_dim=self.head_dim,
-            max_len=total_len, batch=self.batch, dtype=self.dtype, device=self.device,
+            max_len=staging_len, batch=self.batch, dtype=self.dtype, device=self.device,
         )
 
     def set_prefill_pos(self, off: int) -> None:
-        """prefill 每块开始前：把 `pos` 与暂存区游标都设到该块起点。"""
+        """prefill 每块开始前：把 `pos` 与暂存区游标都设到该块起点。
+
+        整段模式：暂存区按**绝对位置**索引，游标 = `off`。
+        分块模式：暂存区只装当前块，游标 = 0（每块从块内 0 开始写）。
+        """
         self.pos.fill_(int(off))
         self._ensure_staging()
-        self.staging.pos.fill_(int(off))
+        self.staging.pos.fill_(0 if self._chunk else int(off))
 
     def update(self, key: torch.Tensor, value: torch.Tensor, layer_idx: int):
         """写入。**返回 `(None, None)`** —— 注意力改走 `attend()` / `attend_prefill()`。
@@ -742,38 +770,97 @@ class KVInt8Cache:
         vmn.index_copy_(2, g, vmin.unsqueeze(2).to(self.dtype))
         vst.index_copy_(2, g, vstep.unsqueeze(2).to(self.dtype))
 
-    def finish_prefill(self, total: int) -> None:
-        """prefill 结束：量化整组 → 填尾部环 → 刷设备标量 → **释放暂存区**（真省显存的一步）。
+    def _quantize_range(self, start_abs: int, q_abs: int, rel_len: int) -> None:
+        """把暂存区 `[0, rel_len)`（绝对位置 `[start_abs, q_abs)`）量化进 int8 常驻。
 
-        只量化 `[0, Q)` 的整组；`[Q, total)` 那 ≤63 个 token 留在环里保持 fp16。
+        ⚠️ **一次量化整段**，不要按组循环：按组是 36 层 × 64 组 × 2 张量 ≈ 4600 次
+        小 kernel 调用，实测把 4096 token 的 prefill 拖到 18s（本机单次启动 ~13.5us）。
         """
-        self._ensure_staging()
-        from .kvquant import quantize_int8
-
-        total = int(total)
-        q = total // self.group * self.group
-        n_groups = q // self.group
+        g0, g1 = start_abs // self.group, q_abs // self.group
         for layer in range(self.num_slots):
             src_k = self.staging.key_cache[layer]
             src_v = self.staging.value_cache[layer]
-            # ⚠️ **一次量化整段**，不要按组循环：按组是 36 层 × 64 组 × 2 张量 ≈ 4600 次
-            # 小 kernel 调用，实测把 4096 token 的 prefill 拖到 18s（本机单次启动 ~13.5us）。
-            if n_groups:
-                kq, kmn, kst = quantize_int8(src_k[:, :, :q], self.group, "token")
-                vq, vmn, vst = quantize_int8(src_v[:, :, :q], self.group, "token")
-                self.kq[layer][:, :, :q] = kq
-                self.vq[layer][:, :, :q] = vq
-                self.kmn[layer][:, :, :n_groups] = kmn
-                self.kst[layer][:, :, :n_groups] = kst
-                self.vmn[layer][:, :, :n_groups] = vmn
-                self.vst[layer][:, :, :n_groups] = vst
-            # 尾部环：最近 ≤64 个 token，槽位 = 绝对位置 mod 64
+            kq, kmn, kst = quantize_int8(src_k[:, :, :rel_len], self.group, "token")
+            vq, vmn, vst = quantize_int8(src_v[:, :, :rel_len], self.group, "token")
+            self.kq[layer][:, :, start_abs:q_abs] = kq
+            self.vq[layer][:, :, start_abs:q_abs] = vq
+            self.kmn[layer][:, :, g0:g1] = kmn
+            self.kst[layer][:, :, g0:g1] = kst
+            self.vmn[layer][:, :, g0:g1] = vmn
+            self.vst[layer][:, :, g0:g1] = vst
+
+    def finish_chunk(self, end_abs: int) -> None:
+        """分块 prefill 的**非最后一块**结束时调用：量化本块的整组，游标复位等下一块。
+
+        要求本块长度是 `group` 的倍数（`decode.prefill` 的分块规则保证，最后一块除外）
+        —— 组边界不跨块 ⇒ **分块量化与整段量化逐位一致**。
+        `end_abs` 是本块末尾的绝对位置。
+        """
+        if self.staging is None:
+            raise RuntimeError("finish_chunk 需要 begin_prefill 先建暂存区")
+        if not self._chunk:
+            raise RuntimeError("finish_chunk 只在分块模式有效（begin_prefill(chunk=...)）")
+        end_abs = int(end_abs)
+        q = end_abs // self.group * self.group
+        start = int(self.pos.item())
+        rel = q - start
+        if rel:
+            self._quantize_range(start, q, rel)
+        self.staging.pos.fill_(0)
+
+    def finish_prefill(self, total: int) -> None:
+        """prefill 结束：量化剩余整组 → 填尾部环 → 刷设备标量 → **释放暂存区**（真省显存的一步）。
+
+        只量化 `[0, Q)` 的整组；`[Q, total)` 那 ≤63 个 token 留在环里保持 fp16。
+        分块模式下前面块已被 `finish_chunk` 量化掉，这里只处理最后一块。
+        """
+        self._ensure_staging()
+        total = int(total)
+        q = total // self.group * self.group
+        n_groups = q // self.group
+        if self._chunk:
+            start = int(self.pos.item())
+            rel = q - start
+            if rel:
+                if rel > self.staging.max_len:
+                    raise RuntimeError(
+                        f"最后一块的对齐前缀 {rel} 超出暂存区 {self.staging.max_len}")
+                self._quantize_range(start, q, rel)
             take = min(total, self.group)
             if take:
-                slots = torch.remainder(
-                    torch.arange(total - take, total, device=self.pos.device), self.group)
-                self.tail_k[layer].index_copy_(2, slots, src_k[:, :, total - take : total])
-                self.tail_v[layer].index_copy_(2, slots, src_v[:, :, total - take : total])
+                if total - take < start:
+                    raise RuntimeError(
+                        f"最后一块 {total - start} token < group {self.group}："
+                        "尾部环装不下（分块规则应保证最后一块 ≥ group）")
+                for layer in range(self.num_slots):
+                    slots = torch.remainder(
+                        torch.arange(total - take, total, device=self.pos.device), self.group)
+                    self.tail_k[layer].index_copy_(
+                        2, slots, self.staging.key_cache[layer][:, :, total - take - start : total - start])
+                    self.tail_v[layer].index_copy_(
+                        2, slots, self.staging.value_cache[layer][:, :, total - take - start : total - start])
+        else:
+            for layer in range(self.num_slots):
+                src_k = self.staging.key_cache[layer]
+                src_v = self.staging.value_cache[layer]
+                # ⚠️ **一次量化整段**，不要按组循环：按组是 36 层 × 64 组 × 2 张量 ≈ 4600 次
+                # 小 kernel 调用，实测把 4096 token 的 prefill 拖到 18s（本机单次启动 ~13.5us）。
+                if n_groups:
+                    kq, kmn, kst = quantize_int8(src_k[:, :, :q], self.group, "token")
+                    vq, vmn, vst = quantize_int8(src_v[:, :, :q], self.group, "token")
+                    self.kq[layer][:, :, :q] = kq
+                    self.vq[layer][:, :, :q] = vq
+                    self.kmn[layer][:, :, :n_groups] = kmn
+                    self.kst[layer][:, :, :n_groups] = kst
+                    self.vmn[layer][:, :, :n_groups] = vmn
+                    self.vst[layer][:, :, :n_groups] = vst
+                # 尾部环：最近 ≤64 个 token，槽位 = 绝对位置 mod 64
+                take = min(total, self.group)
+                if take:
+                    slots = torch.remainder(
+                        torch.arange(total - take, total, device=self.pos.device), self.group)
+                    self.tail_k[layer].index_copy_(2, slots, src_k[:, :, total - take : total])
+                    self.tail_v[layer].index_copy_(2, slots, src_v[:, :, total - take : total])
 
         self.pos.fill_(total)
         self.first.fill_(0)
@@ -792,6 +879,10 @@ class KVInt8Cache:
         """prefill 一块的注意力：`[0, off+n)` 的 fp16 暂存区 + 因果掩码。
 
         ⚠️ `LeanAttention.forward` 先 `update` 再调这里，所以暂存区里**已经**有本块的 K/V。
+
+        分块模式下暂存区只装当前块：前面块已量化进 int8，这里**反量化后拼在前面**
+        （等价于"先还原再算"，误差与解码路径同级）。代价是每层每块一次前缀反量化 ——
+        块越大反量化次数越少、暂存区越大，由 `begin_prefill(chunk=...)` 权衡。
         """
         self._ensure_staging()
         n = query.shape[2]
@@ -799,6 +890,24 @@ class KVInt8Cache:
         hist = off + n
         key = self.staging.key_cache[layer_idx][:, :, :hist]
         value = self.staging.value_cache[layer_idx][:, :, :hist]
+        if self._chunk:
+            abs_start = int(self.pos.item())
+            if abs_start:
+                g = abs_start // self.group
+                pk = dequantize_int8(
+                    self.kq[layer_idx][:, :, :abs_start],
+                    self.kmn[layer_idx][:, :, :g], self.kst[layer_idx][:, :, :g],
+                    group_size=self.group, axis="token",
+                )
+                pv = dequantize_int8(
+                    self.vq[layer_idx][:, :, :abs_start],
+                    self.vmn[layer_idx][:, :, :g], self.vst[layer_idx][:, :, :g],
+                    group_size=self.group, axis="token",
+                )
+                key = torch.cat([pk, key], dim=2)
+                value = torch.cat([pv, value], dim=2)
+            off = abs_start
+            hist = abs_start + n
         gq = self.num_q_heads // self.num_kv_heads
         key = key[:, :, None, :, :].expand(1, self.num_kv_heads, gq, hist, self.head_dim)
         key = key.reshape(1, self.num_q_heads, hist, self.head_dim).contiguous()

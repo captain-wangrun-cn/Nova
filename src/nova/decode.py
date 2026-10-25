@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from .cache import StaticKVCache, WindowedKVCache
-from .kvattn import KVInt8Cache
+from .kvattn import GROUP_T, KVInt8Cache
 
 # ---- 容量分桶 ----
 
@@ -105,6 +105,7 @@ class GraphDecoder:
         dtype: torch.dtype = torch.float16,
         quant: str = "off",
         cross_mode: str = "off",
+        prefill_chunk: int = 0,
     ) -> None:
         self.model = model
         self.text = model.model
@@ -120,6 +121,15 @@ class GraphDecoder:
         if quant not in ("off", "int8"):
             raise ValueError(f"quant 只支持 'off' / 'int8'，收到 {quant!r}")
         self.quant = quant
+        # int8 分块 prefill（六·补十二 ① 的 8K 显存修法）：暂存区只装一块，
+        # 前面块反量化参与注意力。0 = 整段（旧行为）。
+        self.prefill_chunk = int(prefill_chunk)
+        if self.prefill_chunk:
+            if self.quant != "int8":
+                raise ValueError("prefill_chunk 目前只在 quant='int8' 下支持")
+            if self.prefill_chunk % GROUP_T:
+                raise ValueError(
+                    f"prefill_chunk {self.prefill_chunk} 必须是 {GROUP_T} 的倍数（组边界对齐）")
 
         # 滑动窗口（E2）：`swa_window > 0` 时局部层只用 **2W** 个槽（ring），全局层仍按 max_len。
         self.swa_window = int(getattr(self.cfg, "swa_window", 0) or 0)
@@ -224,6 +234,34 @@ class GraphDecoder:
 
     # ---- eager prefill ----
 
+    def _prefill_parts(self, offset: int, n: int) -> list[int]:
+        """prefill 的分块大小列表（和恒为 n）。
+
+        - 滑窗：每块 = 窗口 W，最后一块可短（旧行为）；
+        - int8 + `prefill_chunk`：块尽量 = `prefill_chunk`，**每块都是 group 的倍数**
+          （组边界对齐 ⇒ 分块量化与整段量化**逐位一致**），只有最后一块可带 `n % group`
+          的余量，余量 < group 时并进前一块（保证尾部环能从最后一块取满 64 个 token）；
+        - 其余：整段一块（旧行为）。
+        """
+        if self.swa_window:
+            chunk = self.swa_chunk
+            return [chunk] * (n // chunk) + ([n % chunk] if n % chunk else [])
+        budget = self.prefill_chunk
+        if not budget or n <= budget:
+            return [n]
+        group = self.cache.group
+        if offset % group:
+            raise ValueError(f"分块 prefill 要求 offset 是 {group} 的倍数，收到 offset={offset}")
+        parts = [budget] * (n // budget) + ([n % budget] if n % budget else [])
+        if parts[-1] < group:
+            # 余量并进**最后一块**（顺序不能乱：块起点必须是 group 的倍数，
+            # 只有最后一块的尾部允许带 n % group 的余量）。
+            # ⚠️ 不能写 `parts[-1] += parts.pop()`：增强赋值先 LOAD 旧 parts[-1]
+            # 再执行 pop，最后把"旧值+余量"存回**新的** parts[-1]（实测 [64,64,2]→[64,4]）。
+            remainder = parts.pop()
+            parts[-1] += remainder
+        return parts
+
     @torch.inference_mode()
     def prefill(
         self,
@@ -250,10 +288,15 @@ class GraphDecoder:
         n = input_ids.shape[1]
         if n + offset > self.max_len:
             raise ValueError(f"prompt 长度 {n} + 起点 {offset} 超过 max_len {self.max_len}")
+        parts = self._prefill_parts(offset, n)
         if hasattr(self.cache, "begin_prefill"):
             # int8 流式 cache（①.5）：按**实际会写入的 token 数**建 fp16 暂存区
-            # （不按 max_len —— max_len=8192 的整段暂存区是 2.7 GiB，8GB 卡不能那么花）
-            self.cache.begin_prefill(offset + n)
+            # （不按 max_len —— max_len=8192 的整段暂存区是 2.7 GiB，8GB 卡不能那么花）。
+            # 分块 prefill（六·补十二 ① 的 8K 修法）再砍一刀：暂存区只装最大的一块。
+            if self.quant == "int8" and len(parts) > 1:
+                self.cache.begin_prefill(offset + n, chunk=max(parts), base=offset)
+            else:
+                self.cache.begin_prefill(offset + n)
         self.cache.pos.fill_(offset)
         if self.swa_window:
             # ring 的掩码靠 `first` 判断"哪些槽还没写过"；全长 cache 不需要。
@@ -263,10 +306,9 @@ class GraphDecoder:
             self.cache.first.fill_(min(int(self.cache.first.item()), offset))
         # 滑动窗口开启时**必须分块**：局部层的 ring 只有 2W 个槽，一次写 n > 2W 会互相覆盖。
         # 分块大小取 W（== 窗口），这样"上一块的尾巴 + 本块" ≤ 2W，局部层看得见它需要的一切。
-        chunk = self.swa_chunk if self.swa_window else n
         out = None
-        for c0 in range(0, n, chunk):
-            nc = min(chunk, n - c0)
+        c0 = 0
+        for part_i, nc in enumerate(parts):
             off = offset + c0
             self.cache.pos.fill_(off)
             if hasattr(self.cache, "set_prefill_pos"):
@@ -288,9 +330,19 @@ class GraphDecoder:
                 cross_mode=self.cross_mode,
                 logits_to_keep=1,
             )
+            if (
+                self.quant == "int8"
+                and hasattr(self.cache, "finish_chunk")
+                and part_i < len(parts) - 1
+            ):
+                # 分块 prefill（六·补十二 ①）：非最后一块当场量化（组边界已对齐），
+                # 最后一块（可带 n % 64 余量）留给 finish_prefill 统一收尾。
+                self.cache.finish_chunk(off + nc)
+            c0 += nc
         if hasattr(self.cache, "finish_prefill"):
-            # int8 流式 cache（①.5）：整段 prefill 结束后量化整组 + 填尾部环 + 释放暂存区。
-            # **不能每块量化**：分组的尺子要等 64 个 token 全到齐，跨块的组会被切坏。
+            # int8 流式 cache（①.5）：prefill 结束后量化剩余整组 + 填尾部环 + 释放暂存区。
+            # **跨块的组不能在这里才量化**：分组的尺子要等 64 个 token 全到齐，
+            # 所以分块时每块（除最后一块）必须在块末 `finish_chunk` 当场量化。
             self.cache.finish_prefill(offset + n)
         # ⚠️ 必须填**第一个生成 token**，不能填最后一个 prompt token：
         # prefill 已把整个 prompt 写进 cache（位置 offset..offset+n-1），pos 指向 offset+n。
