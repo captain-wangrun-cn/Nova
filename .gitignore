@@ -30,3 +30,6 @@ reports/web-*.txt
 .secrets/
 .env
 *.key
+
+# 本地工具配置（Claude Code 个人权限设置，不入库）
+.claude/settings.local.json

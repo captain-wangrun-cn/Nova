@@ -1,0 +1,4 @@
+# 仓库一律存 LF；工作区按文件类型给出行尾。
+# Windows 侧编辑器存的 CRLF 在 add 时自动归一化，不再产生整文件噪音 diff。
+* text=auto
+*.bat text eol=crlf
