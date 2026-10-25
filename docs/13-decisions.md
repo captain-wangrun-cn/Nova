@@ -1112,6 +1112,35 @@
 - **回归边界：** S5 专项 `23 passed`；完整回归 `148 passed、1 failed`，唯一失败为既有 `test_prefetch_range_matches_stream` 的 offset=13 字节顺序问题，与本轮 S5 无关，未在本轮修改。
 - **报告：** [reports/s5-claude633-train-ab.md](../reports/s5-claude633-train-ab.md)；checkpoint 与训练 JSON 位于 `.tmp/s5-eval/`（gitignored）。
 
+---
+
+## D55 · 少数据训练质量包：按行为选 checkpoint + epochs/accum/余弦调度
+
+- **日期：** 2026-10-25
+- **决策：** 针对 D54 暴露的结构性问题，训练入口（`src/s5_train_spike.py`）新增四件事：
+  1. **按行为分选 checkpoint**：`--eval-probes`（探针清单）+ `--eval-every N` 训练中跑 held-out 记忆探针（off/correct/swap），排序键 =（correct expected 命中率，−correct forbidden 命中率，swap expected 命中率），超过历史最优就存 `cross_blocks.best.pt`；step 0 先评一次作 base 对照分，结果里记录 `beats_base`。**选择依据只能是行为，不能是 loss**。
+  2. `--epochs E`：按 epoch 遍历全部样本（每轮重洗牌），步数 = ceil(E·N/accum) —— D54 的 10 步只见过 10/485 个样本，小数据集根本没被覆盖。
+  3. `--accum k`：梯度累积，一次优化器步消耗 k 个样本（峰值显存不变），梯度更平滑。
+  4. `--lr-schedule cosine` + `--lr-warmup`：少步数下开局大步最容易把基座行为训坏，余弦把坡修缓，末段小步给行为评测留出"更接近基座"的候选点。
+- **理由（已核查·代码层）：** D54 的 loss 0.78→0.18 但 correct 14/32→7/32 —— 唯一 checkpoint 是"最后一步"，且没有任何机制在训练中观察行为。纯函数测试已钉死排序方向：D54 的负结果（correct 7/32、forbidden 5/32）必须排输 base（14/32、2/32）。
+- **验证状态：** `selection_key` / `select_eval_subset` / 清洗判据纯函数测试本机（Linux/CPU）`25 passed`；`lr_at` 与训练入口测试在 Windows 回归里跑（依赖 torch）。**GPU 端到端待实测**：真训练（建议 `--epochs 1 --accum 4 --lr-schedule cosine --lr-warmup 2 --eval-every 2`）+ base/post/best 三方 A/B，验证 best 是否优于 post、是否超过 base。
+- **边界：** 排序键的权重（correct 优先、off 不进键）是设计选择，未调参；评测用探针子集（默认均匀 8 条）只是行为代理，正式结论仍要全量 32 条。
+- **关联：** `src/s5_train_spike.py`、`src/s5_eval_mem.py`（`selection_key`/`select_eval_subset`）、`tests/test_s5_eval_pure.py`、`tests/test_s5_training_eval.py`；承接 D53/D54。
+
+---
+
+## D56 · int8 分块 prefill：暂存区只装一块，组对齐保证逐位一致
+
+- **日期：** 2026-10-25
+- **决策：** 落地 HANDOFF 六·补十二 ① 挂账的 8K 显存修法（修法当时已定，本轮实现）：
+  1. `GraphDecoder(prefill_chunk=N)`：int8 prefill 按 N（64 的倍数）分块；**每块起点都是 group 的倍数**（余量 <64 并进最后一块），暂存区只装最大一块 —— 8192 的暂存区从 1.2 GiB 降到 ~150 MiB（chunk=1024）。
+  2. 非最后一块在块末 `KVInt8Cache.finish_chunk()` **当场量化**（原来"不能每块量化"的约束靠组对齐解除：组边界不跨块 ⇒ 分块量化与整段量化**逐位一致**）；最后一块仍由 `finish_prefill` 量化对齐前缀 + 填尾部环。
+  3. `attend_prefill` 分块时把前面块的 int8 **反量化后拼在当前块前面**（等价"先还原再算"），因果掩码用绝对位置。
+- **理由（已核查·CPU 单测）：** ① 分块量化（含带余量的最后一块）与整段量化的 kq/vq/尺子/尾部环**逐位一致**（`tests/test_kvattn_prefill_chunk.py`）；② `attend_prefill` 分块拼接与"手工反量化 + 拼接 + SDPA"逐位一致；③ 相对 fp16 原值的 relL2 < 0.05（int8 组量化正常量级）；④ 分块规则（对齐/并块/offset 校验）单测钉死。全链路纯 torch（SDPA + 量化算子），**不碰 Triton 融合核**。
+- **代价（推测，待实测）：** 每层每块一次前缀反量化 —— 块越大次数越少、暂存区越大；prefill CPU 侧多 ~72×(块数−1) 次量化 kernel 启动。默认不启用（`prefill_chunk=0` = 旧行为逐位不变）。
+- **待实测（Windows GPU）：** 8K 端到端数字与峰值显存（记账：模型 ~2.8 + int8 常驻 1.2 + 暂存 ~0.15 + 瞬时反量化 ≈ **5.5–6 GiB**，D17 内）；真数据 K/V 的数值复核（D42 那套搬到分块 prefill 路径）；`bench_int8_decode` 的对比数字（带 `clocks.sm`）。
+- **关联：** `src/nova/kvattn.py`（`begin_prefill(chunk=,base=)`/`finish_chunk`/`attend_prefill`）、`src/nova/decode.py`（`prefill_chunk`/`_prefill_parts`）、`tests/test_kvattn_prefill_chunk.py`；承接 D38/D40/D42/D43。
+
 
 > 正文按**追加顺序**排列（D38–D41 的编号与出现位置不一致是正常的 —— 本文件只追加，不改历史条目）。
 
@@ -1169,3 +1198,7 @@
 | D50 | S5 Claude 200 条蒸馏通过：key2 分组拿到思考段，`mem` 成独立判据类别 | 已定（**尚未进训练入口实跑 / 尚未 A/B**） |
 | D51 | S5 Claude 第二轮：额度转向 mem + 工具调用，拿到三条负结果 | 已定（**98.3% 通过；尚未 A/B；放大中**） |
 | D52 | S5 Claude 第三轮：模板化长历史与工具扩量通过，硬清洗 374/374 | 已定（**尚未 A/B；尚未正式训练**） |
+| D53 | S5 训练与记忆 A/B 入口落地：分组切分 + cross_blocks checkpoint 校验 | 已定（**尚未运行完整训练 / 尚未 GPU 质量评测**） |
+| D54 | S5 Claude 633 条简单训练与记忆 A/B：loss 降但行为变差（负结果） | 已定（**只证明管线通，不声称学会**） |
+| D55 | 少数据训练质量包：按行为选 checkpoint + epochs/accum/余弦调度 | 代码落地（**纯函数已测；GPU 端到端待实测**） |
+| D56 | int8 分块 prefill：暂存区只装一块，组对齐逐位一致 | 代码落地（**CPU 单测过；8K GPU 端到端待实测**） |
