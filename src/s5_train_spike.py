@@ -15,11 +15,13 @@ import argparse
 import json
 import os
 import pathlib
+import random
 import statistics
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -36,8 +38,40 @@ import chatfmt  # noqa: E402
 from nova.loader import load_nova  # noqa: E402
 
 DEFAULT_DATA = REPO / "data/s5-samples/gemini-3.1-flash-lite.jsonl"
+DEFAULT_CLAUDE_DATA = (
+    REPO / "data/s5-samples/batch200-claude-clean.jsonl",
+    REPO / "data/s5-samples/batch2-claude-clean.jsonl",
+    REPO / "data/s5-samples/batch3-claude-clean.jsonl",
+)
 DEFAULT_RESULTS = REPO / "reports/s5-train-spike-results.json"
 DEFAULT_CKPT = REPO / ".tmp/s5-train-spike/cross_blocks.pt"
+
+
+def load_checkpoint(nova, path: str | pathlib.Path) -> dict[str, Any]:
+    """加载只含 cross_blocks 的 checkpoint，并校验模型结构。"""
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint, dict) or "cross_blocks" not in checkpoint:
+        raise ValueError(f"checkpoint 缺少 cross_blocks: {path}")
+    model_name = checkpoint.get("model")
+    if model_name not in (None, "Qwen/Qwen3-VL-4B-Instruct"):
+        raise ValueError(f"checkpoint 基座不匹配: {model_name!r}")
+    expected = nova.model.cross_blocks.state_dict()
+    state = checkpoint["cross_blocks"]
+    if set(state) != set(expected):
+        missing = sorted(set(expected) - set(state))
+        extra = sorted(set(state) - set(expected))
+        raise ValueError(f"cross_blocks 键不匹配: missing={missing[:3]} extra={extra[:3]}")
+    for key, value in state.items():
+        if not isinstance(value, torch.Tensor) or tuple(value.shape) != tuple(expected[key].shape):
+            raise ValueError(f"cross_blocks.{key} 形状不匹配: {getattr(value, 'shape', None)}")
+    nova.model.cross_blocks.load_state_dict(state)
+    return checkpoint
+
+
+def _data_paths(args) -> list[pathlib.Path]:
+    if args.data:
+        return list(args.data)
+    return list(DEFAULT_CLAUDE_DATA if args.claude else (DEFAULT_DATA,))
 
 
 def clock_sm() -> int | None:
@@ -54,7 +88,7 @@ def clock_sm() -> int | None:
 
 
 def encode_sft(tok, messages: list[dict], max_len: int) -> tuple[list[int], list[int]]:
-    """整段对话编码；system + user 位置 label = -100，只训 assistant 段。"""
+    """整段对话编码；历史位置 label = -100，只训最后一条 assistant。"""
     full_text = chatfmt.render(tok, messages, add_generation_prompt=False)
     prefix_text = chatfmt.render(tok, messages[:-1], add_generation_prompt=True)
     full_ids = tok(full_text, add_special_tokens=False)["input_ids"]
@@ -62,37 +96,75 @@ def encode_sft(tok, messages: list[dict], max_len: int) -> tuple[list[int], list
     if full_ids[: len(prefix_ids)] != prefix_ids:
         raise RuntimeError("assistant 前缀对不上；不能安全构造 labels")
     labels = [-100] * len(prefix_ids) + full_ids[len(prefix_ids) :]
-    if max_len:
-        full_ids = full_ids[:max_len]
-        labels = labels[:max_len]
+    if max_len and len(full_ids) > max_len:
+        # 保留最后一条 assistant，不能从左侧截断后把所有监督信号裁掉。
+        full_ids = full_ids[-max_len:]
+        labels = labels[-max_len:]
+    if not any(label != -100 for label in labels):
+        raise ValueError("截断后没有 assistant labels；请增大 --max-len")
     return full_ids, labels
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Nova 本地 10 步训练 spike")
-    parser.add_argument("--data", type=pathlib.Path, default=DEFAULT_DATA)
+    parser.add_argument("--data", type=pathlib.Path, nargs="*", default=None)
+    parser.add_argument("--claude", action="store_true", help="使用三个 Claude clean 批次")
+    parser.add_argument("--holdout-fraction", type=float, default=0.2)
+    parser.add_argument("--split-seed", type=int, default=20261018)
+    parser.add_argument("--include-soft-warnings", action="store_true")
+    parser.add_argument("--manifest", type=pathlib.Path, default=None)
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--max-len", type=int, default=0, help="0 = 不截断")
+    parser.add_argument("--max-len", type=int, default=0, help="0 = 不截断；截断保留 assistant 尾部")
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--optim", choices=("paged_adam8bit", "adam8bit"), default="paged_adam8bit")
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_RESULTS)
     parser.add_argument("--ckpt", type=pathlib.Path, default=DEFAULT_CKPT)
     args = parser.parse_args()
 
-    samples = [
-        json.loads(line)
-        for line in args.data.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+    paths = _data_paths(args)
+    from s5_data import audit_rows, is_training_eligible, read_jsonl, split_by_group
+
+    all_samples = read_jsonl(paths)
+    if not all_samples:
+        raise SystemExit(f"没有样本：{', '.join(map(str, paths))}")
+    train_samples, holdout_samples, split_manifest = split_by_group(
+        all_samples, holdout_fraction=args.holdout_fraction, seed=args.split_seed
+    )
+    train_samples = [
+        sample for sample in train_samples if is_training_eligible(sample, args.include_soft_warnings)
     ]
-    if not samples:
-        raise SystemExit(f"没有样本：{args.data}")
+    if not train_samples:
+        raise SystemExit("分组切分后没有可训练样本")
+    split_manifest.update(
+        {
+            "source_files": [str(path) for path in paths],
+            "audit": audit_rows(all_samples),
+            "train_ids": [sample.get("id") for sample in train_samples],
+            "holdout_ids": [sample.get("id") for sample in holdout_samples],
+            "excluded_train_ids": [
+                sample.get("id")
+                for sample in all_samples
+                if sample not in train_samples and sample not in holdout_samples
+            ],
+            "include_soft_warnings": bool(args.include_soft_warnings),
+        }
+    )
+    if args.manifest:
+        args.manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.manifest.write_text(
+            json.dumps(split_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    samples = train_samples
+    random.Random(args.split_seed).shuffle(samples)
     tok = chatfmt.load_tokenizer()
     encoded = [encode_sft(tok, s["messages"], args.max_len) for s in samples]
-    print("samples: " + ", ".join(
-        f"{s['id']}={len(ids)}" for s, (ids, _) in zip(samples, encoded)
-    ))
+    print(
+        f"samples={len(samples)} holdout={len(holdout_samples)} "
+        f"excluded={len(split_manifest['excluded_train_ids'])}"
+    )
+    print("source_files=" + ",".join(str(path) for path in paths))
 
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
@@ -196,6 +268,13 @@ def main() -> None:
                 "cross_mode": "predictive",
                 "gradient_checkpointing": True,
                 "lr": args.lr,
+                "trainable": "cross_blocks",
+                "source_files": [str(path) for path in paths],
+                "split_seed": args.split_seed,
+                "holdout_fraction": args.holdout_fraction,
+                "train_ids": split_manifest["train_ids"],
+                "holdout_ids": split_manifest["holdout_ids"],
+                "excluded_train_ids": split_manifest["excluded_train_ids"],
             },
         },
         args.ckpt,
@@ -206,8 +285,10 @@ def main() -> None:
     clocks = [r["clock_sm"] for r in records if r["clock_sm"] is not None]
     result = {
         "created": datetime.now(timezone.utc).isoformat(),
-        "data": str(args.data),
+        "data": [str(path) for path in paths],
         "samples": [s["id"] for s in samples],
+        "holdout_samples": [s["id"] for s in holdout_samples],
+        "split": split_manifest,
         "config": {
             "steps": args.steps,
             "warmup": args.warmup,

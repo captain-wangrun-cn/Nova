@@ -104,6 +104,7 @@ class GraphDecoder:
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.float16,
         quant: str = "off",
+        cross_mode: str = "off",
     ) -> None:
         self.model = model
         self.text = model.model
@@ -112,7 +113,9 @@ class GraphDecoder:
         self.batch = batch
         self.device = device
         self.dtype = dtype
-        # `quant="int8"`：KV 常驻只有 int8 + fp16 尾部环（①.5，见 reports/kv-int8-fused-attn.md）。
+        if cross_mode not in ("off", "on", "predictive"):
+            raise ValueError(f"cross_mode 只支持 off / on / predictive，收到 {cross_mode!r}")
+        self.cross_mode = cross_mode
         # `"off"` 保持 fp16 cache + SDPA（默认，行为逐位不变）。
         if quant not in ("off", "int8"):
             raise ValueError(f"quant 只支持 'off' / 'int8'，收到 {quant!r}")
@@ -282,7 +285,7 @@ class GraphDecoder:
                 past_key_values=self.cache,
                 attention_mask=mask,
                 window_mask=wmask,
-                cross_mode="off",
+                cross_mode=self.cross_mode,
                 logits_to_keep=1,
             )
         if hasattr(self.cache, "finish_prefill"):
@@ -311,7 +314,7 @@ class GraphDecoder:
             position_ids=position_ids,
             attention_mask=mask,
             window_mask=wmask,
-            cross_mode="off",
+            cross_mode=self.cross_mode,
         )
         logits = self.model.lm_head_forward(hidden)
         # 贪心选下一个 token 并**原地写回**输入缓冲 —— 下一次 replay 直接读它

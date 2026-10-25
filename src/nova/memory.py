@@ -342,9 +342,16 @@ class MemoryStore:
         self.items.append(MemoryItem(k.contiguous(), v.contiguous(), label))
         return len(self.items) - 1
 
-    def write(self, model, input_ids: torch.Tensor, span: tuple[int, int], label: str | None = None) -> int:
+    def write(
+        self,
+        model,
+        input_ids: torch.Tensor,
+        span: tuple[int, int],
+        label: str | None = None,
+        cross_mode: str = "off",
+    ) -> int:
         """从 `input_ids` 的 `span` 区间写入一条记忆（在**真实上下文**里抓 K/V）。"""
-        k, v = capture_kv(model.model, input_ids, span)
+        k, v = capture_kv(model.model, input_ids, span, cross_mode=cross_mode)
         return self.add(k, v, label=label)
 
     # ---- 联想检索 ----
@@ -741,22 +748,26 @@ class MemorySession:
         threshold: float | None = None,
         query_last: int = 4,
         device: str | torch.device = "cuda",
+        cross_mode: str = "off",
     ) -> None:
         from .decode import GraphDecoder
 
         self.store = store
         self.model = model
         self.text = model.model
-        self.dec = GraphDecoder(model, max_len=max_len, device=device)
+        self.dec = GraphDecoder(model, max_len=max_len, device=device, cross_mode=cross_mode)
         self.top_k = int(top_k)
         self.threshold = threshold
         self.query_last = int(query_last)
+        self.cross_mode = cross_mode
         self._captured = False
 
     # ---- 写入 ----
 
     def write(self, input_ids: torch.Tensor, span: tuple[int, int], label: str | None = None) -> int:
-        return self.store.write(self.model, input_ids, span, label=label)
+        return self.store.write(
+            self.model, input_ids, span, label=label, cross_mode=self.cross_mode
+        )
 
     # ---- 检索 + prefill ----
 
@@ -852,7 +863,13 @@ class MemorySession:
         if query_span is not None:
             query_span = (max(int(query_span[0]), int(query_span[1]) - self.query_last), int(query_span[1]))
         t0 = time.perf_counter()
-        query = query_vectors(self.text, full, span=query_span, n_last=self.query_last)
+        query = query_vectors(
+            self.text,
+            full,
+            span=query_span,
+            n_last=self.query_last,
+            cross_mode=self.cross_mode,
+        )
         query_ms = (time.perf_counter() - t0) * 1000
         q0 = int(query_span[0]) if query_span is not None else max(0, full.shape[1] - self.query_last)
         item_starts, query_starts = self._frames(base, q0, frame)
