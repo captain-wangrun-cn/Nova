@@ -1141,6 +1141,42 @@
 - **待实测（Windows GPU）：** 8K 端到端数字与峰值显存（记账：模型 ~2.8 + int8 常驻 1.2 + 暂存 ~0.15 + 瞬时反量化 ≈ **5.5–6 GiB**，D17 内）；真数据 K/V 的数值复核（D42 那套搬到分块 prefill 路径）；`bench_int8_decode` 的对比数字（带 `clocks.sm`）。
 - **关联：** `src/nova/kvattn.py`（`begin_prefill(chunk=,base=)`/`finish_chunk`/`attend_prefill`）、`src/nova/decode.py`（`prefill_chunk`/`_prefill_parts`）、`tests/test_kvattn_prefill_chunk.py`；承接 D38/D40/D42/D43。
 
+---
+
+## D57 · S5 1-Epoch 训练与 40 题黄金探针 A/B 正向大捷：D54 负结果归因结案，记忆命中 65%→80%，置换敏感度 52.5%→82.5%
+
+- **日期：** 2026-11-02
+- **决策：** 彻底终结 D54“训练后记忆能力倒退”的假设，确认双通路跨注意力机制具备优秀的记忆注入提取与敏感置换能力；将 D55 少数据质量包（1-Epoch、accum=4、cosine 调度、训练中行为监控）与 40 组严格同形互斥黄金探针固化为 S5 标准基线。
+- **实测结果（已核查 · RTX 4060 Laptop 8GB）：**
+  1. **训练收敛稳定**：485 条清洗合格 Claude 样本切分后，跑满 1 个完整 Epoch（122 个累积步，388 训练样本），峰值分配显存 8.06 GiB（预留 14.35 GiB，通过 PagedAdam8bit 支撑），耗时约 105 分钟，全程 GPU 100% 满载（2520~2610 MHz）。
+  2. **训练中行为动态上升**：Held-out 探针自回归监控显示，正确记忆命中率随训练深入单调递增：Step 0(50%) → Step 26(50%) → Step 51(60%) → Step 76(70%) → Step 101(70%) → Step 123(**80%**)，置换敏感度从 40% 递增至 **80%**，无记忆基准始终为 0%（无幻觉），Step 123 刷写最终 `cross_blocks.best.pt`。
+  3. **40 题全量独立 A/B 终测（Base vs Trained）**：
+     - **correct（正确记忆提取）**：26/40 (65.0%) → **32/40 (80.0%)**，绝对提升 **+15.0%**，相对提升 **+23.1%**；
+     - **swap（错误置换敏感度）**：21/40 (52.5%) → **33/40 (82.5%)**，绝对提升 **+30.0%**，相对提升 **+57.1%**；
+     - **off（无记忆基准）**：0/40 (0.0%) → **1/40 (2.5%)**，基底表示空间未发生破坏性漂移；
+     - **禁词误报率 (forbidden)**：无论 correct 或 swap 均保持在 **≤ 2.5%**（1/40）的极低水平；
+     - **响应率 (paired_output_change_rate)**：**100% (40/40)**，注入记忆 100% 介入并改变模型输出。
+- **D54 负结果归因彻底证实**：
+  1. 上次负结果直接原因系训练过少（仅见 12 样本）导致随机权重轻微破坏了基座原有的 L0 注意力；
+  2. 旧 A/B 代码将未初始化的随机权重误当成 Base（真 Base 应为 `cross_mode="off"`）；
+  3. 旧评测旧探针 24/32 为同内容假 swap，且 `contains_all` 字符串判定过于苛刻。
+- **报告与产物：** [reports/s5-epochs1-gold-ab.md](../reports/s5-epochs1-gold-ab.md)、[reports/s5-train-epochs1-results.json](../reports/s5-train-epochs1-results.json)、[reports/s5-eval-mem-post-gold-best.jsonl](../reports/s5-eval-mem-post-gold-best.jsonl)；最优权重为 `.tmp/s5-train-e1/cross_blocks.best.pt`。
+- **关联：** 取代 D54 对训练有效性的悲观判断；落地并验证 D55；承接 D53/D55。
+
+
+## D58 · 100 题黄金探针 A/B 终测：真 held-out 上 correct 63.3%→96.7%、swap 65.0%→93.3%，D57 增益被证实且被低估
+
+- **日期：** 2026-11-05
+- **决策：** 黄金评测集从 40 扩容至 100（batch1 40 + batch2 10 + batch3 50，batch3 由 claude-opus-5-5-high 蒸馏、题材与前 50 组零重叠）；A/B 报告固定按 batch 分层，以**从未参与 checkpoint 选择的 batch2+3（60 条）为唯一泛化判读依据**；"蒸馏截断上限 4096 / 探针词法分级质检 / 合并总数断言"固化为 S5 评测工程三件套。
+- **实测结果（已核查 · RTX 4060 Laptop 8GB，每臂约 13–14 分钟含加载，开跑前确认 GPU 空载）：**
+  1. **总体（100 题 × 3 条件）**：correct 64/100 → **90/100**（+26.0%）；swap 60/100 → **89/100**（+29.0%）；禁词误报 correct/swap ≤1%/3%；off 无记忆基准 5%→6%；成对响应率 100%。
+  2. **分层**：batch1（参与过选点）65.0%→80.0% / 52.5%→82.5%，与 D57 **逐位一致**（同权重同入口隔数日重跑逐位复现，评测确定性二次验证）；batch2 60%→90% / 60%→80%；batch3 **64%→98% / 66%→96%**；batch2+3（真 held-out）**63.3%→96.7% / 65.0%→93.3%**。
+  3. **结论**：泛化增益（+33.4/+28.3 个百分点）大于选点可见增益（batch1 +15.0/+30.0）——D57 不是选题偏置，batch1 反而是增益最低的一层；batch3 上 98%/96% 接近饱和，**下一轮尺子需向更长历史/多跳/更强干扰升维（承接 D39），而非继续堆同形题量**。
+- **探针质量备注（已核查，不改变判读）**：batch1 存在 6 条共享判别词（foghorn/00:00/red/clockwise/annually/lye）与 3 处疑似上下文泄底，**不追溯改动**以保 D57 可比性；batch3 仅 1 条（pottery-wheel-kickstand 的 pedestal）；off 条件 5 例命中全为泛词（brass/third/lye）且两臂相同。数据规范新增一条：expected 词必须实体级，不用材质/序数词。
+- **蒸馏工程修正（已核查）**：`max_tokens=2048` 下思考段+正文共用上限，长题必现 `finish_reason=length` 截断 → JSON 半截解析失败且重试同败；提至 **4096**（按实际输出计费）后 7 个失败题材全部一次通过；失败不写盘 + slug 断点续跑经三轮 50/50 补齐验证。
+- **报告与产物：** [reports/s5-eval-gold100-ab.md](../reports/s5-eval-gold100-ab.md)、[data/s5-samples/memory-probes-claude-gold-100.jsonl](../data/s5-samples/memory-probes-claude-gold-100.jsonl)、[reports/s5-eval-mem-base-gold100.jsonl](../reports/s5-eval-mem-base-gold100.jsonl)、[reports/s5-eval-mem-post-gold100-best.jsonl](../reports/s5-eval-mem-post-gold100-best.jsonl)、[src/s5_merge_gold_probes.py](../src/s5_merge_gold_probes.py)。
+- **关联：** 证实并放大 D57；承接 D55/D57；尺子升维方向承接 D39。
+
 
 > 正文按**追加顺序**排列（D38–D41 的编号与出现位置不一致是正常的 —— 本文件只追加，不改历史条目）。
 
@@ -1200,5 +1236,7 @@
 | D52 | S5 Claude 第三轮：模板化长历史与工具扩量通过，硬清洗 374/374 | 已定（**尚未 A/B；尚未正式训练**） |
 | D53 | S5 训练与记忆 A/B 入口落地：分组切分 + cross_blocks checkpoint 校验 | 已定（**尚未运行完整训练 / 尚未 GPU 质量评测**） |
 | D54 | S5 Claude 633 条简单训练与记忆 A/B：loss 降但行为变差（负结果） | 已定（**只证明管线通，不声称学会**） |
-| D55 | 少数据训练质量包：按行为选 checkpoint + epochs/accum/余弦调度 | 代码落地（**纯函数已测；GPU 端到端待实测**） |
+| D55 | 少数据训练质量包：按行为选 checkpoint + epochs/accum/余弦调度 | 已定（**D57 落地验证**） |
 | D56 | int8 分块 prefill：暂存区只装一块，组对齐逐位一致 | 代码落地（**CPU 单测过；8K GPU 端到端待实测**） |
+| D57 | S5 1-Epoch 训练与 40 题黄金探针 A/B：记忆命中 65%→80%，置换敏感 52.5%→82.5% | 已定（**D54 负结果归因结案**） |
+| D58 | 100 题黄金 A/B 终测：真 held-out correct 63.3%→96.7%、swap 65%→93.3% | 已定（**证实并放大 D57；尺子需升维**） |

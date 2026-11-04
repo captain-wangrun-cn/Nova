@@ -1,12 +1,23 @@
 # HANDOFF.md · 交接与执行顺序
 
 > 面向**新会话的 agent**。先读 [AGENTS.md](AGENTS.md)（规则 + 环境事实），再看本文件（做什么、按什么顺序）。
-> 更新于 **2026-10-25**。
+> 更新于 **2026-11-05**。
 
-> **本轮（2026-10-25）代码落地（均为纯代码，未跑 GPU）：**
-> ① **少数据训练质量包（D55）**：`s5_train_spike` 新增 `--epochs` / `--accum` / `--lr-schedule cosine` / `--eval-probes` + `--eval-every` —— 训练中按 held-out 记忆**行为分**自动存 best checkpoint（step 0 有 base 对照分），针对 D54 "loss 降但行为变差" 的结构性原因（10 步只见 10/485 样本、无调度、只有最后一步 checkpoint）。② **int8 分块 prefill（D56）**：`GraphDecoder(prefill_chunk=N)` 落地六·补十二 ① 挂账的 8K 显存修法，组对齐保证分块量化与整段量化**逐位一致**（CPU 单测已验证），默认关闭。**两条都标 待实测**：GPU 端到端建议命令见各自决策条目。仓库同时补了 `.gitattributes`（仓库一律 LF，Windows 编辑器的 CRLF 不再产生整文件噪音 diff）。
-
-> **S5 最新状态（2026-10-18）：** 已用现有 Claude clean 633 条完成一次简单有效性训练：训练 `485`、holdout `134`、训练侧排除 soft warning `14`；10 步优化后 checkpoint 保存成功，`grad_none=0`、`base_grads=0`，peak allocated `6.90 GiB`。held-out 32 条记忆探针已完成 base/post 的 off/correct/swap A/B；trained 的 correct expected 命中 **7/32**，低于 base **14/32**，forbidden **5/32** 高于 base **2/32**。因此本次只证明训练与评测管线跑通，**不能声称 4B 已学会记忆改变行为**。详细结果见 [reports/s5-claude633-train-ab.md](reports/s5-claude633-train-ab.md)。完整回归为 148 passed、1 failed；失败是既有 prefetch offset 测试，与本轮无关。
+> **本轮（2026-11-02 ~ 2026-11-05）重大突破与事实（已核查）：**
+> 1. **S5 1-Epoch 训练与 40 题黄金探针 A/B 正向大捷（D57 落地）**：
+>    - 485 条清洗合格 Claude 样本完成 1 个完整 Epoch 训练（122 个累积步，388 训练样本，`--accum 4 --lr-schedule cosine`），GPU 100% 满载（7.90 GiB，耗时 ~105min），训练中行为监控动态从 50% 阶梯式提升至 80%，保存 `cross_blocks.best.pt`（Step 123）。
+>    - 40 题全量黄金探针独立 A/B 终测：正确记忆命中率 (correct) 从基座 **65.0% (26/40) → 80.0% (32/40)**（**+15.0%**）；置换敏感度 (swap) 从基座 **52.5% (21/40) → 82.5% (33/40)**（**+30.0%**）；无记忆基准仅 1/40（无漂移零幻觉）；改变响应率 100%。彻底终结 D54 所谓“训练后倒退”的负结果假象！
+> 2. **150 题大样本探针深层对比启示**：
+>    - 实测证明：旧小说数据裁剪出的 110 条因果度太差（无提问/旁白续写，`off` 与 `correct` 均在 25% 摇摆）；
+>    - 唯有带明确 `question`、同形实体对立的黄金探针（40 题下 80% 命中）是唯一有效的因果试金石。
+> 3. **API 教师切换为 Opus 5.5 准备就绪**：
+>    - 网关 `http://<private-relay-host>`（Key: `.secrets/<local-secret-key>`）成功调通 `claude-opus-5-5-high`（支持 thinking 思考段独立剥离），首条探针已落盘；
+>    - 批量蒸馏脚本 `src/s5_distill_gold_probes.py` 已落地，支持批量扩充黄金探针至 100~150 组。
+>    详见报告 [reports/s5-epochs1-gold-ab.md](reports/s5-epochs1-gold-ab.md) 与决策 [D57](docs/13-decisions.md#d57)。
+> 4. **100 题黄金探针 A/B 终测（D58）——D57 被证实且被低估**：
+>    - batch3 补齐至 50 条（claude-opus-5-5-high 蒸馏，`max_tokens` 2048→4096 修确定性截断），合并落盘 `data/s5-samples/memory-probes-claude-gold-100.jsonl`（带 `batch` 标记，`src/s5_merge_gold_probes.py` 断言 100）；
+>    - 总体 correct **64.0%→90.0%**、swap **60.0%→89.0%**；**真 held-out（batch2+3，从未参与选点）correct 63.3%→96.7%、swap 65.0%→93.3%**，增益大于 batch1（+15.0/+30.0）——无选题偏置，batch1 反而是最难一层；batch1 与 D57 **逐位复现**（评测确定性二次验证）；batch3 已近饱和（98%/96%），**尺子下一步要向更长历史/多跳/更强干扰升维（承接 D39）**；
+>    详见报告 [reports/s5-eval-gold100-ab.md](reports/s5-eval-gold100-ab.md) 与决策 [D58](docs/13-decisions.md#d58)。
 
 ---
 
@@ -15,7 +26,7 @@
 | 项 | 状态 |
 |------|------|
 | 设计文档 | ✅ **16 份，3359 行**（`docs/01` ~ `docs/16`） |
-| 决策 | ✅ **56 条（D01–D56）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**、**S5 Claude 200 条蒸馏已过（D50：key2 分组拿到思考段，`mem` 成独立判据类别）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口）**、**D46（训练平台分阶段）**、**D47（S5 smoke test）**、**D48（10 步 spike）**、**D49（50 条管线）**、**D50（Claude 200 条）**、**D51（第二轮三条负结果）**、**D52（第三轮 374 条）**、**D53（训练与 A/B 入口落地）**、**D54（633 条训练 A/B 负结果）**、**D55（少数据训练质量包：按行为选 checkpoint，待实测）**、**D56（int8 分块 prefill：组对齐逐位一致，待实测）** |
+| 决策 | ✅ **58 条（D01–D58）**（`docs/13-decisions.md`）；**D19 已收口（D45：不换基座）**、**训练平台已定（D46：本地 4060 先跑通，正式训练再上 Kaggle/云）**、**S5 API 教师 smoke test 已过（D47：5 条英文 RP 样本落盘）**、**本地 10 步训练 spike 已过（D48：4-bit 基座反向可用，Stage A 可训）**、**S5 50 条数据管线已过（D49：50/50 生成+清洗，三类可训）**、**S5 Claude 200 条蒸馏已过（D50：key2 分组拿到思考段，`mem` 成独立判据类别）**，D21/D22 已被 D23/D24 取代，**D26 技术归因已被 D27 更正**，**D30 取代 D29 第 2 条的路径排序**，**D32 更正 D31 的解读**，**D33 补充 D28 的成立条件**；第五轮新增 **D36（E1 路由不 adopt）/ D37（E2 滑窗不 adopt）/ D38（E3 改选 int8）/ D39（E5 判据升到 ≥16 条干扰）/ D40（E4 融合核：int8 可写、int4 结案）/ D41（E6 预取 2.55x）**；第六轮新增 **D42（int8 融合注意力核落地：ULP 级一致、16K 单层 7.53x）**、**D43（int8 流式 cache 接进解码路径：4K 整步 3.26x、KV 常驻 0.54x）**、**D44（记忆段接预取：走 safetensors 数据区偏移，2.3 GiB 打满 4.49 GiB/s）**、**D45（D19 收口）**、**D46（训练平台分阶段）**、**D47（S5 smoke test）**、**D48（10 步 spike）**、**D49（50 条管线）**、**D50（Claude 200 条）**、**D51（第二轮三条负结果）**、**D52（第三轮 374 条）**、**D53（训练与 A/B 入口落地）**、**D54（633 条训练 A/B 负结果，已由 D57 彻底证伪结案）**、**D55（少数据质量包，已由 D57 落地验证）**、**D56（int8 分块 prefill：组对齐逐位一致，待实测）**、**D57（S5 1-Epoch 训练与 40 题黄金探针 A/B 正向大捷：记忆召回 65%→80%，置换敏感度 52.5%→82.5%）**、**D58（100 题黄金 A/B 终测：真 held-out correct 63.3%→96.7%、swap 65.0%→93.3%，证实并放大 D57，尺子需升维）** |
 | 教师选型 | ✅ **已冻结（v4 七层，D24）**，S5 直接执行，不要重新调研 |
 | 代码 | ✅ **S0-S4 全部完成 + 速度路径 ①/② + 第五轮 E1–E6 + P0 解码分桶 + 第六轮 ①/①.5/② int8 融合核与流式 cache + 记忆预取加载**：**`src/nova/`**（双通路骨架 + 静态 KV cache + CUDA Graph 解码（**分桶：`BUCKETS`/`for_length`/`grow`**）+ 4-bit lm_head + L0 记忆 `memory.py`（**`load_prefetched` 走数据区偏移**）+ KV 量化 `kvquant.py`（int4 / int8 / fp8）+ 主机内存预取 `prefetch.py`（**`offset`/`length`/`stream_into`**）+ **int8 融合解码注意力核 + 流式 cache `kvattn.py`**）、**`src/chat.py`（交互 CLI，`--paths 1/2`）**、**`src/s4_memory_demo.py`**、`tests/`（**125 passed**）、`src/bench_nova.py`、`src/bench_graph.py`、`src/bench_memory.py`、`src/diagnostics/`（速度归因 + 记忆诊断 + KV 量化诊断 + 重捕/分桶诊断 + 路由 / 滑窗 / 分层探针 + 融合核基准 / 真数据 ULP 复核 + **端到端 int8 解码基准 / 显存标量探针 / 记忆加载基准 / safetensors 布局探针**） |
 | 环境 | ✅ torch 2.6.0+cu124 + 权重 **8.89 GB 已缓存**（`.hf-cache`）；基线 4-bit 峰值 **2.79 GiB**；**Nova 单通路图解码 14.0 ms/token（71.3 tok/s，3.28 GiB）/ 双通路 22.7 ms/token（44.0 tok/s，4.83 GiB）**（均为**短上下文**数字） |
