@@ -36,12 +36,17 @@ def contains_any(text: str, forbidden: Iterable[str] | None) -> bool:
     return any(normalize_output(item) in normalized for item in (forbidden or ()))
 
 
-def classify_result(row: dict[str, Any]) -> dict[str, Any]:
+def classify_result(row: dict[str, Any], min_hits: int = 1) -> dict[str, Any]:
     output = str(row.get("output", ""))
+    expected = row.get("expected") or []
+    forbidden = row.get("forbidden") or []
+    normalized_out = normalize_output(output)
+    hits = sum(1 for item in expected if normalize_output(item) in normalized_out)
     return {
         **row,
-        "expected_hit": contains_all(output, row.get("expected") or []),
-        "forbidden_hit": contains_any(output, row.get("forbidden") or []),
+        "expected_hit": (hits >= min_hits) if expected else False,
+        "expected_hits_count": hits,
+        "forbidden_hit": contains_any(output, forbidden),
         "memory_used": bool(row.get("memory_used")),
     }
 
@@ -162,6 +167,35 @@ def _token_parts(tok, render, find_span, messages: list[dict[str, str]], questio
     )
 
 
+def normalize_probe(probe: dict[str, Any], condition: str) -> tuple[list[dict], list[dict], list[str], list[str], str]:
+    """归一化探针格式，同时支持旧 probe_manifest 格式与新 gold probe 格式。
+
+    返回 (messages, memory_messages, expected, forbidden, question)。
+    """
+    if "context" in probe and "memory_correct" in probe:
+        question = str(probe["question"])
+        messages = list(probe["context"]) + [{"role": "user", "content": question}]
+        mem_corr = {"role": "user", "content": probe["memory_correct"]}
+        mem_wrong = {"role": "user", "content": probe["memory_wrong"]}
+        if condition == "off":
+            return messages, [], probe.get("expected_correct", []), probe.get("forbidden_correct", []), question
+        elif condition == "correct":
+            return messages, [mem_corr], probe.get("expected_correct", []), probe.get("forbidden_correct", []), question
+        elif condition == "swap":
+            return messages, [mem_corr, mem_wrong], probe.get("expected_wrong", []), probe.get("forbidden_wrong", []), question
+        else:
+            raise ValueError(f"未知 condition: {condition}")
+    else:
+        messages = probe["messages"]
+        question = str(messages[-1]["content"])
+        mem_msgs = probe.get("memory_messages") or []
+        if condition in ("correct", "swap"):
+            selected = [mem_msgs[0]] if condition == "correct" else mem_msgs
+        else:
+            selected = []
+        return messages, selected, probe.get("expected", []), probe.get("forbidden", []), question
+
+
 def run_probe(
     nova,
     tok,
@@ -170,22 +204,20 @@ def run_probe(
     max_len: int,
     max_new: int,
     runtime=None,
+    cross_mode: str = "predictive",
 ) -> dict[str, Any]:
     if runtime is None:
         runtime = _load_runtime()
     torch, EOS_ID, EOS_ID_ALT, find_span, render, _load_nova, MemorySession, MemoryStore, _load_checkpoint = runtime
-    messages = probe["messages"]
-    question = str(messages[-1]["content"])
+    messages, memory_messages, expected, forbidden, question = normalize_probe(probe, condition)
     history_ids, current_ids, query_span = _token_parts(
         tok, render, find_span, messages, question, torch
     )
     store = MemoryStore.for_model(nova)
-    memory_messages = probe.get("memory_messages") or []
     if condition in ("correct", "swap"):
         if not memory_messages or (condition == "swap" and len(memory_messages) < 2):
-            raise ValueError(f"{condition} 条件需要足够 memory_messages: {probe.get('id')}")
-        selected = [memory_messages[0]] if condition == "correct" else memory_messages
-        for index, memory_message in enumerate(selected):
+            raise ValueError(f"{condition} 条件需要足够 memory_messages: {probe.get('id') or probe.get('slug')}")
+        for index, memory_message in enumerate(memory_messages):
             memory_text = render(tok, [memory_message], add_generation_prompt=False)
             memory_ids = tok(memory_text, add_special_tokens=False)["input_ids"]
             content = str(memory_message["content"])
@@ -194,10 +226,11 @@ def run_probe(
                 nova,
                 torch.tensor([memory_ids], device="cuda"),
                 memory_span,
-                label=str(probe.get("memory_labels", ["correct", "wrong"])[index]),
+                label=str(probe.get("memory_labels", ["correct", "wrong"])[index] if "memory_labels" in probe else ("correct" if index == 0 else "wrong")),
+                cross_mode=cross_mode,
             )
     force_index = 1 if condition == "swap" else None
-    session = MemorySession(store, nova, max_len=max_len, cross_mode="predictive")
+    session = MemorySession(store, nova, max_len=max_len, cross_mode=cross_mode)
     info = session.prefill(
         history_ids,
         current_ids,
@@ -208,12 +241,12 @@ def run_probe(
     output_ids = session.generate(max_new, {EOS_ID, EOS_ID_ALT})
     output = tok.decode(output_ids, skip_special_tokens=True).strip()
     return {
-        "id": probe.get("id"),
-        "probe_id": probe.get("probe_id", probe.get("id")),
+        "id": probe.get("id") or probe.get("slug"),
+        "probe_id": probe.get("probe_id", probe.get("slug", probe.get("id"))),
         "condition": condition,
         "output": output,
-        "expected": probe.get("expected", []),
-        "forbidden": probe.get("forbidden", []),
+        "expected": expected,
+        "forbidden": forbidden,
         "memory_used": info.used_memory,
         "memory_hits": info.hits,
         "forced_memory": info.forced,
@@ -229,34 +262,41 @@ def main() -> None:
     parser.add_argument("--max-len", type=int, default=2048)
     parser.add_argument("--max-new", type=int, default=32)
     parser.add_argument("--paths", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--cross-mode", choices=("off", "on", "predictive"), default=None,
+                        help="默认 base 走 off（纯基座），trained 走 predictive")
     args = parser.parse_args()
     runtime = _load_runtime()
     torch, _EOS_ID, _EOS_ID_ALT, _find_span, _render, load_nova, _MemorySession, _MemoryStore, load_checkpoint = runtime
     nova, _hf, tok = load_nova(norm_impl=args.norm, num_paths=args.paths)
     arm = "base"
+    default_cross = "off"
     if args.ckpt:
         load_checkpoint(nova, args.ckpt)
         arm = "trained"
+        default_cross = "predictive"
+    cross_mode = args.cross_mode or default_cross
     nova.eval()
     probes = load_jsonl(args.probes)
     rows: list[dict[str, Any]] = []
     for probe in probes:
         conditions = ["off"]
-        if probe.get("memory_messages"):
+        if "context" in probe and "memory_correct" in probe:
+            conditions += ["correct", "swap"]
+        elif probe.get("memory_messages"):
             conditions += ["correct"]
             if len(probe["memory_messages"]) > 1:
                 conditions.append("swap")
         for condition in conditions:
             rows.append({
                 "arm": arm,
-                **run_probe(nova, tok, probe, condition, args.max_len, args.max_new, runtime),
+                **run_probe(nova, tok, probe, condition, args.max_len, args.max_new, runtime, cross_mode=cross_mode),
             })
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
         "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
         encoding="utf-8",
     )
-    print(json.dumps({"arm": arm, **summarize(rows)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"arm": arm, "cross_mode": cross_mode, **summarize(rows)}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

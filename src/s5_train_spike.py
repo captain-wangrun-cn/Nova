@@ -384,6 +384,8 @@ def main() -> None:
 
         def behavior_eval(step: int) -> tuple[dict, tuple[float, float, float]]:
             # 先释放已消费的梯度再评测；评测在 inference_mode 里跑，结束后空 cache。
+            # step 0 对应 base 对照分，必须用 off（纯基座）；训练后步数用 predictive
+            eval_cross = "off" if step == 0 else "predictive"
             optimizer.zero_grad(set_to_none=True)
             was_training = nova.training
             nova.eval()
@@ -391,7 +393,9 @@ def main() -> None:
             try:
                 for probe in eval_subset:
                     conditions = ["off"]
-                    if probe.get("memory_messages"):
+                    if "context" in probe and "memory_correct" in probe:
+                        conditions += ["correct", "swap"]
+                    elif probe.get("memory_messages"):
                         conditions.append("correct")
                         if len(probe["memory_messages"]) > 1:
                             conditions.append("swap")
@@ -400,6 +404,7 @@ def main() -> None:
                             run_probe(
                                 nova, tok, probe, condition,
                                 args.eval_max_len, args.eval_max_new,
+                                cross_mode=eval_cross,
                             )
                         )
             finally:

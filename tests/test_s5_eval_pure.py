@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from s5_eval_mem import selection_key, select_eval_subset  # noqa: E402
+from s5_eval_mem import normalize_probe, selection_key, select_eval_subset  # noqa: E402
 
 
 def _summary(correct, swap, off=None, *, total=32):
@@ -75,3 +75,55 @@ def test_subset_edges():
     assert select_eval_subset(probes, 1) == [{"id": 0}]
     # round(i * 3 / 2)：0、1.5→2（banker's rounding）、3
     assert [p["id"] for p in select_eval_subset(probes, 3)] == [0, 2, 3]
+
+
+def test_normalize_probe_gold_format():
+    gold = {
+        "slug": "gold-1",
+        "context": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+        "memory_correct": "Correct fact.",
+        "memory_wrong": "Wrong fact.",
+        "question": "Where is it?",
+        "expected_correct": ["correct"],
+        "forbidden_correct": ["wrong"],
+        "expected_wrong": ["wrong"],
+        "forbidden_wrong": ["correct"],
+    }
+    # off: 无记忆，预期正确词
+    msgs, mems, exp, forb, q = normalize_probe(gold, "off")
+    assert len(msgs) == 3
+    assert msgs[-1]["content"] == "Where is it?"
+    assert mems == []
+    assert exp == ["correct"]
+    assert forb == ["wrong"]
+
+    # correct: 注入正确记忆
+    msgs, mems, exp, forb, q = normalize_probe(gold, "correct")
+    assert len(mems) == 1
+    assert mems[0]["content"] == "Correct fact."
+    assert exp == ["correct"]
+
+    # swap: 注入正确与错误记忆，预期错误词
+    msgs, mems, exp, forb, q = normalize_probe(gold, "swap")
+    assert len(mems) == 2
+    assert mems[1]["content"] == "Wrong fact."
+    assert exp == ["wrong"]
+    assert forb == ["correct"]
+
+
+def test_normalize_probe_legacy_format():
+    legacy = {
+        "id": "leg-1",
+        "messages": [{"role": "user", "content": "q?"}],
+        "memory_messages": [{"role": "user", "content": "m1"}, {"role": "user", "content": "m2"}],
+        "expected": ["ans"],
+        "forbidden": ["bad"],
+    }
+    msgs, mems, exp, forb, q = normalize_probe(legacy, "correct")
+    assert len(mems) == 1
+    assert mems[0]["content"] == "m1"
+    assert exp == ["ans"]
+
+    msgs, mems, exp, forb, q = normalize_probe(legacy, "swap")
+    assert len(mems) == 2
+    assert exp == ["ans"]
