@@ -1,0 +1,70 @@
+{
+  "created": "2026-11-10T11:06:45.874968+00:00",
+  "total": 106,
+  "clean": 100,
+  "reviewed_accept": 100,
+  "by_case_type": {
+    "behavior": 40,
+    "state_update": 40,
+    "joint": 20
+  },
+  "flag_counts": {
+    "mem_verbatim_recall": 2,
+    "mem4_semantic_rejected": 6
+  },
+  "original_flag_counts": {
+    "mem_verbatim_recall": 2,
+    "mem4_semantic_rejected": 6,
+    "mem_answer_missing": 5,
+    "mem4_rubric_review": 5,
+    "refusal": 1
+  },
+  "full_tokens": {
+    "min": 364,
+    "max": 454
+  },
+  "supervised_tokens": {
+    "min": 9,
+    "max": 87
+  },
+  "failures": [
+    {
+      "id": "s5f-mem-private-feedback-p3-high",
+      "flags": [
+        "mem_verbatim_recall",
+        "mem4_semantic_rejected"
+      ]
+    },
+    {
+      "id": "s5f-mem-photo-consent-p4-high",
+      "flags": [
+        "mem_verbatim_recall",
+        "mem4_semantic_rejected"
+      ]
+    },
+    {
+      "id": "s5f-mem-deadline-study-slot-p1-high",
+      "flags": [
+        "mem4_semantic_rejected"
+      ]
+    },
+    {
+      "id": "s5f-mem-deadline-study-slot-p2-high",
+      "flags": [
+        "mem4_semantic_rejected"
+      ]
+    },
+    {
+      "id": "s5f-mem-deadline-study-slot-p3-high",
+      "flags": [
+        "mem4_semantic_rejected"
+      ]
+    },
+    {
+      "id": "s5f-mem-deadline-study-slot-p4-high",
+      "flags": [
+        "mem4_semantic_rejected"
+      ]
+    }
+  ]
+}

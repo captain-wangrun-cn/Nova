@@ -1256,3 +1256,16 @@
 | D57 | S5 1-Epoch 训练与 40 题黄金探针 A/B：记忆命中 65%→80%，置换敏感 52.5%→82.5% | 已定（**D54 负结果归因结案**） |
 | D58 | 100 题黄金 A/B 终测：真 held-out correct 63.3%→96.7%、swap 65%→93.3% | 已定（**证实并放大 D57；尺子需升维**） |
 | D59 | L1 新增 GPT-4o 风格教师：chat 类别 110 条，$0.0013/条 | 已定（**扩充 D24；反谄媚三红线**） |
+
+---
+
+## D60 · Opus 4.6 第四轮记忆行为蒸馏：100 条合格，原生 Messages 请求 high，逐条语义复核
+
+- **日期：** 2026-11-10
+- **决策：** 延续 D51 的 Claude 记忆优先，不扩旧 RP／工具、不动 gold。新增 25 个英文场景 × 4 问法，最终 **100 条 `mem`**：**40 行为提醒／调整、40 多次改口与相似实体隔离、20 两条记忆联合推理**；包含缺信息不猜和无关记忆不硬提的对照。本轮只蒸馏、清洗，不训练。
+- **high 边界（已核查／待验证）：** D50 的旧 `budget_tokens` 配置没有证明 high 生效，历史结论不改。本轮单独新入口使用官方 Anthropic Python SDK 2.6.0 连接既有网关 `/v1/messages`，`thinking.type=adaptive` + `output_config.effort=high`；协议探测及正式调用全部返回指定 `claude-opus-4-6-thinking`。这只证明网关接受请求，**内部 effort／实际后端身份不能由回显验证**，每条记录 `effort_effective=unverified`；不制造 `-high` 模型 ID，不修改旧三轮入口。
+- **数据结果（已核查）：** 首轮 100 次生成全部成功、无重试，逐条语义审查 **94/100**；2 条有 earlier 式回忆宣告，4 条把“空闲段适合另一作业”擅自当成“已安排”，后者普通词面判据全部漏检。6 条以**新 ID＋独立修订题面／raw／sidecar**补采，6/6 通过；旧错误输出与拒收理由保留。最终 100 条，配比 40/40/20。
+- **验收（已核查）：** 主助手逐条阅读，verdict 绑定正文 SHA256；五条词面漏匹配和一条合理缺信息声明保留语义理由，覆盖的误标进入 `original_flags` 而不残留为默认训练过滤警告。完整学生样本 **364–454 token**、最后回答监督 **9–87 token**，历史全 `-100`；不截断。最终 25 组／100 唯一 ID、无默认训练不合格行；单独按现有分组策略得 80 train／20 holdout，仅 CPU 核查未训练。相关 **84 CPU tests passed**；GPU 忙（3436 MiB／40%）未跑全套 GPU 测试。
+- **成本与调用边界：** 批次账本 **106 次 started／106 completed／0 failed**，另 1 次协议探测；正式批次输入 40,467／输出 14,074 token。思考 sidecar 106/106 非空，均不进 `messages`。累计调用上限 110，含失败重试但不含单独协议探测；**网关不提供 usage.cost，实付未知，不冒充美元熔断**。
+- **边界：** 短历史行为面扩展，不是 ≥16 干扰或长历史压力测试；四问法仍按 slug 同组；语义复核非独立盲审，部分教师模板与追问风格仍存。第四轮未自动加入旧 `--claude` 默认三批；训练收益、4o 风格收益均**待后续 A/B**。
+- **关联与产物：** [reports/s5-claude-round4.md](../reports/s5-claude-round4.md)、[reports/s5-claude-batch4-cleaning.json](../reports/s5-claude-batch4-cleaning.json)；`src/s5_mem_seeds4.py`、`src/s5_distill_mem4.py`、`src/s5_clean_mem4.py` 与三份 CPU 回归文件；最终 `data/s5-samples/batch4-claude-clean.jsonl`（100 条，gitignored）。承接 D18／D45／D50／D51／D53／D58。
