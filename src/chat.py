@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import pathlib
 import sys
 import time
 from pathlib import Path
@@ -113,6 +114,12 @@ def main() -> None:
                     help="静态 KV cache 的槽位数（也是 prompt + 生成长度的上限）")
     ap.add_argument("--max-new", type=int, default=512, help="单轮最多生成多少个 token")
     ap.add_argument("--system", type=str, default=None, help="可选的 system prompt")
+    ap.add_argument("--system-file", type=str, default=None,
+                    help="从文件读 system prompt（长 prompt 免引号转义）")
+    ap.add_argument("--ckpt", type=str, default=None,
+                    help="cross_blocks checkpoint（训练权重）；给定后 cross-mode 默认 predictive")
+    ap.add_argument("--cross-mode", type=str, default=None, choices=["off", "on", "predictive"],
+                    help="cross_blocks 模式；默认 off（基座行为），带 --ckpt 时默认 predictive")
     ap.add_argument("--temperature", type=float, default=0.7, help="0 = 贪心解码")
     ap.add_argument("--top-p", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=20)
@@ -135,8 +142,20 @@ def main() -> None:
     if not args.no_lm_head4:
         enable_lm_head_4bit(nova)
 
+    cross_mode = args.cross_mode
+    if args.ckpt:
+        from s5_train_spike import load_checkpoint
+
+        meta = load_checkpoint(nova, args.ckpt)
+        cross_mode = cross_mode or "predictive"
+        print(f"已加载 cross_blocks checkpoint（step={meta.get('step')}）· cross_mode={cross_mode}")
+    elif cross_mode is None:
+        cross_mode = "off"
+    if args.paths != 2 and args.ckpt:
+        raise SystemExit("训练 checkpoint 是双通路 cross_blocks，必须 --paths 2")
+
     n_layers = nova.model.num_cache_layers
-    dec = GraphDecoder(nova, max_len=args.max_len)
+    dec = GraphDecoder(nova, max_len=args.max_len, cross_mode=cross_mode)
 
     stop_ids = {tok.eos_token_id}
     for extra in ("<|im_end|>", "<|endoftext|>"):
@@ -149,7 +168,10 @@ def main() -> None:
         torch.manual_seed(args.seed)
         gen.manual_seed(args.seed)
 
-    base = [{"role": "system", "content": args.system}] if args.system else []
+    system_text = args.system
+    if args.system_file:
+        system_text = pathlib.Path(args.system_file).read_text(encoding="utf-8").strip()
+    base = [{"role": "system", "content": system_text}] if system_text else []
     messages = list(base)
     captured = False
 
