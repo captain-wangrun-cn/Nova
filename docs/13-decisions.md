@@ -1269,3 +1269,50 @@
 - **成本与调用边界：** 批次账本 **106 次 started／106 completed／0 failed**，另 1 次协议探测；正式批次输入 40,467／输出 14,074 token。思考 sidecar 106/106 非空，均不进 `messages`。累计调用上限 110，含失败重试但不含单独协议探测；**网关不提供 usage.cost，实付未知，不冒充美元熔断**。
 - **边界：** 短历史行为面扩展，不是 ≥16 干扰或长历史压力测试；四问法仍按 slug 同组；语义复核非独立盲审，部分教师模板与追问风格仍存。第四轮未自动加入旧 `--claude` 默认三批；训练收益、4o 风格收益均**待后续 A/B**。
 - **关联与产物：** [reports/s5-claude-round4.md](../reports/s5-claude-round4.md)、[reports/s5-claude-batch4-cleaning.json](../reports/s5-claude-batch4-cleaning.json)；`src/s5_mem_seeds4.py`、`src/s5_distill_mem4.py`、`src/s5_clean_mem4.py` 与三份 CPU 回归文件；最终 `data/s5-samples/batch4-claude-clean.jsonl`（100 条，gitignored）。承接 D18／D45／D50／D51／D53／D58。
+
+
+## D61 · 升维尺子（hard ruler）落地：骨架×槽位代码生成 45 题，教师只做自然化与质检
+
+- **日期：** 2026-11-11
+- **决策：** 执行 D58 指出的尺子升维（更长历史／多跳／更强干扰，承接 D39 的 ≥16 条判据），采用**骨架×槽位×代码展开**分工：骨架与判据结构手写少量（D52 先例），批量展开由本地代码确定性生成（D39 `make_needles` 先例），Opus 5.5 只做逐条自然化（逐字保留槽值＋自动校验）与语义质检，**不参与批量生成**。新尺子是**评测集，永不进训练**，题材与 gold100 零重叠；评测入口 `s5_eval_mem.py` 无需改动（`normalize_probe` 原生兼容）。
+- **实测结果（已核查 · 全部本地 CPU）：**
+  1. 45 题 = hard-long 15（32 条消息、事实埋第 2 轮、3 条同形干扰）＋ hard-hop 15（24 条消息、两事实隔开陈述、答案联合＋词面计算：日期偏移／金额求和／归属链／潮闸条件／交接班）＋ hard-interfere 15（40 条消息、18 条同形事实＝17 干扰＋1 目标）；
+  2. 校验器 V1–V6 构建时强制：判据值两两非子串（评测判定是**纯子串匹配＋min_hits=1**，已核查 `s5_eval_mem.py`）、题面零泄漏、expected_wrong 的值不进上下文（与 gold swap 的 `force_index=1` 语义对齐：强制取回错误记忆时模型须忠实按取回内容作答）、long/interfere 期望值字面在 memory_correct、干扰 ≥16、hop 记忆含全部关键槽值；
+  3. 学生 tokenizer 实测：prompt **372–754 token**、swap 最坏 **792** ≪ 评测默认 `max_len 2048`，无需调参。
+- **词面陷阱（已核查，新发现）：** 序数词存在子串链（`seventh` ⊂ `twenty-seventh`、`third` ⊂ `twenty-third`、`fourth` ⊂ `twenty-fourth`），数字／序数槽位被 V1 直接拒绝——干扰维度的日期槽改用船名池（同形三槽位形状不变）。与 D58"expected 词必须实体级"同类问题，在生成阶段即拦截。
+- **边界：** 45 题是模板展开的**种子版本**，自然化与语义复核完成前不作为最终尺子；hop 的 expected 由代码计算，不要求字面出现在记忆（与 gold 不同，属设计内并已在校验器标注）；中文回复规范不受影响（题目全英文，D18）。
+- **关联与产物：** `src/s5_ruler_hard_seeds.py`、`data/s5-samples/memory-probes-hard-specs.jsonl`（gitignored）；承接 D39／D58；教师自然化入口、语义复核与 `memory-probes-claude-gold-hard.jsonl` 合并待做；尺子上的评测数字**待实测**。
+
+
+## D62 · 双臂训练对照（batch4 / 4o chat）首跑：Arm A 完整 1-epoch，Arm B 被 06:00 死线截断至 step 31；4o 语气增益未证实（下界结果）
+
+- **日期：** 2026-11-12
+- **决策：** 执行"训练 Claude 语料（含 o5.5 时代 batch3/batch4）+ 4o chat 数据 → 评测看进展（重点 4o 语气）"。双臂同配方（D55/D57：1 epoch、accum 4、cosine、lr 1e-4、warmup 5、paged_adam8bit、cross_mode predictive、全新 cross_blocks 初始化）；**Arm B 追加 gpt4o-chat-batch1 ×2 过采样**（chat 占训练样本 ~21.6%）。保底关机经用户三轮指令定为 11-12 06:00，所有截断服从该死线。
+- **实测结果（已核查）：**
+  1. **12 步 spike 与长跑劣化**：spike 步中位 38.6s（峰值 7.3 GiB），但 Arm A 143 步实跑 **73.8s/步**（峰值 8.06 GiB，PagedAdam 换页活跃）——**长跑碎片化使步速近乎翻倍**，这是本轮最大的预算误判来源。D50 的 1.03s/步与 D57 的 95s/步由此统一解释：**步速由显存换页决定，不由算力决定**。
+  2. **Arm A（对照，585 条）**：143 步全程完成，loss 2.10→0.61，行为分 correct 5/10→**8/10**、swap 4/10→**7/10**（best=step 144）。batch4 加入未破坏 D57 配方。
+  3. **Arm B（处理，728 条）**：配置 182 步；**05:18 硬截断，实跑至 step 31**（best.pt：correct 4/6、swap 5/6、off 0/6）。4o 语气在 step 31 已见风格迁移（回复变短 45 词、情绪先行、钩子问句），**但词数 50 下限达标率仅 0.33、praise 组赞美浓度反升——语气增益不成立（下界结果，非终局）**。
+  4. **三臂 chat 红线全零**（列表体/套话开头/AI 收尾/强行正能量）：语料卫生在 base 级训练量下即成立。24 探针 × 3 臂（old485/armA/armB）全部落盘，盲评配对文件已生成待用户验收。
+  5. **gold100 × ArmB（step31）：correct 83/100、swap 86/100、off 幻觉 4/100**——距完整训练的 old485（90/89）仅差 7/3 分。**batch4+4o chat 数据无记忆损伤，记忆行为习得远快于风格目标收敛**；ArmA 与 gold-hard 未评测（死线挤占）。
+- **工程沉淀（已核查）：**
+  1. chat 语气三件套：`src/s5_eval_chat.py`（**cross_mode 必须显式 predictive——GraphDecoder 默认 off，off 下 cross_blocks 完全不参与**）+ `src/s5_score_chat.py`（红线可数指标）+ `src/s5_chat_blind_pairs.py`；
+  2. 升维尺子收口：45/45 自然化（含 2 条债务题重做），判据三形同步（金额词形/无 and/数字——防"660 vs six hundred and sixty"评分漏匹配），合并 `memory-probes-claude-gold-hard.jsonl`；
+  3. **解码伪影（待修）**：chat 评测各臂输出系统性缺失首词（图解码 off-by-one，跨臂一致不影响对比公平性；与 D29 输入缓冲填法同类）；
+  4. 新词守卫误报治理：所有格与句首功能词放行，数字与新专名仍拦截。
+- **边界：** Arm B 欠训练（17% epoch），其 chat 结果不能外推为"4o 数据无用"；gold100 仅 ArmB 在测、ArmA 与 gold-hard 未评测（死线挤占）；base 臂 chat 首轮因参数解析 bug 失败，死线前 13 分钟补跑完成（四臂表齐：base 钩子过剩 2.88 问/条、1 次 AI 收尾，三训练臂全部收敛）；用户盲评未做（不在场）。
+- **关联与产物：** [reports/s5-4o-chat-ab.md](../reports/s5-4o-chat-ab.md)、`.tmp/s5-train-ab/arm{A,B}/` checkpoint、`reports/s5-eval-chat-{old485,armA,armB}.jsonl`、`reports/s5-chat-score.json`、`data/eval/chat-tone-probes.jsonl`、`data/eval/chat-blind-pairs.jsonl`、`data/s5-samples/memory-probes-claude-gold-hard.jsonl`；`src/s5_ruler_hard_seeds.py`、`src/s5_naturalize_ruler.py`、`src/s5_sync_ruler_criteria.py`、`src/s5_eval_chat.py`、`src/s5_score_chat.py`、`src/s5_chat_blind_pairs.py`。承接 D55/D57/D58/D59/D61。
+
+
+## D63 · 双臂对照完结：Arm B 完整重训 + 三尺全量评测——4o 语气增益成立（待盲评终确认），gold-hard 定位修正为稳健性尺子
+
+- **日期：** 2026-11-12
+- **决策：** 完结 D62 的未决项——清空桌面显存占用后 **Arm B 完整重训 1 epoch**，补跑 chat 双 checkpoint、gold100 × ArmA/ArmB-final、gold-hard 双臂；语气结论由"未证实（下界）"升级为**成立（自动指标 + 人工判读，盲评待用户终确认）**。本条取代 D62 的截断状态与未决评测项；D62 的工程发现（步速-换页定律、判据三形、守卫治理）继续有效。
+- **实测结果（已核查）：**
+  1. **Arm B 完整重训**：182 步、728 样本、loss 2.32→1.32、**step_s 中位 25.5s**（首轮 ArmA 73.8s → 清桌面显存后 3 倍提速，**"步速由 PagedAdam 换页决定"获得双向验证**；峰值 8.06 GiB 仍贴顶）；行为分 best=step61（correct 6/6、swap 4/6，6 探针噪声大）。
+  2. **4o 语气增益成立**：① 反谄媚结构——s1 创业题 armA 纯鼓吹（"I'd say go for it"），armB 两 checkpoint 均执行"兴奋→诚实风险"结构；谄媚词 armB(1) ≤ old485(1) < armA(2)=base(2)；② 风格迁移——词数 armA 97.7 → armB 58.9/47.1，emoji 0.12-0.50（base 1.42），钩子问句 1.5-1.67（base 过剩 2.88）；③ 五臂红线（列表体/标题体/套话开头/AI 收尾/强行正能量）除 base 1 次 AI 收尾外全零。
+  3. **残留缺陷**：armBfinal（step183）词数 50 下限达标率仅 0.46——4o 天然简短压过 system prompt 的 "never under 50"；armB-best（step61）0.79 更平衡。
+  4. **gold100 对照（定稿）**：old485 90/89/6、ArmA 89/86/7（batch4 无回归）、ArmB-best 83/86/4（1/3 训练量）、**ArmB-final 90/86/6——correct 与 old485 完全打平，语气最优 checkpoint 记忆零回归，部署首选**。
+  5. **gold-hard 双臂首测与定位修正**：ArmA 39/40/35-resist vs ArmB 37/39/37-resist（correct/off/swap-抗性，几乎无差——**4o 数据只动语气不动检索**）。**关键发现：off≈correct（39-40/45，裸读长上下文即 87-89%）——gold-hard 的事实写在上下文里，测的是"长上下文抗干扰读取 + 抗错误注入稳健性（78-82% 拒绝跟随强制错误记忆）"，不是"记忆注入增益"**；尺子 v2 必须改为事实只在记忆中的 gold100 式设计。
+- **工程与产物：** `reports/s5-4o-chat-ab.md`（定稿）；chat 五臂产物 `reports/s5-eval-chat-{base,old485,armA,armB,armBfinal,armB-step31}.jsonl` + `reports/s5-chat-score.json`；`reports/s5-eval-mem-gold100-{armA,armB,armBfinal}.jsonl`、`reports/s5-eval-mem-hard-{armA,armB}.jsonl`；盲评 `data/eval/chat-blind-pairs.jsonl`（5 标签乱序，对照 A=armA/B=armB/C=armBfinal/D=base/E=old485）；checkpoint `.tmp/s5-train-ab/arm{A,B}/`（Arm B 双 checkpoint）。
+- **边界：** 语气结论的最终确认权在用户盲评；首词缺失伪影（图解码 off-by-one）未修、跨臂一致不影响对比；gold-hard 未测 armBfinal；行为选点 6 探针噪声大（best=step61 或为幸运）；工作区未提交。
+- **关联：** 完结 D62；承接 D55/D57/D58/D59/D61。

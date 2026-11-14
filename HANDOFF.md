@@ -3,7 +3,9 @@
 > 面向**新会话的 agent**。先读 [AGENTS.md](AGENTS.md)（规则 + 环境事实），再看本文件（做什么、按什么顺序）。
 > 更新于 **2026-11-10**。
 
-> **最新增量（2026-11-10，D60，已核查）：** Opus 4.6 第四轮已由主助手完成，最终 **100 条英文 mem**（40 行为调整／40 状态更新与相似实体／20 联合推理），25 场景×4问法；首轮94合格＋6条独立补采合格，错误原文与逐条语义理由保留。网关原生 Messages＋官方SDK请求 adaptive/high，**接受参数但内部high无法验证**。完整学生输入364–454 token，仅末条assistant监督；相关 **84 CPU tests passed**，GPU忙未跑全套。最终 `data/s5-samples/batch4-claude-clean.jsonl`；[报告](reports/s5-claude-round4.md)、[D60](docs/13-decisions.md#d60)。本轮没有训练、不改gold、不动4o；batch4未自动加入旧`--claude`默认三批，未来混合训练需显式`--data`并按slug分组。
+> **最新增量（2026-11-12，D63，已核查）：** 双臂对照**完结**。Arm B 清显存后完整重训：182 步、loss 2.32→1.32、**25.5s/步**（vs ArmA 73.8s——"步速由 PagedAdam 换页决定"双向验证）。**4o 语气增益成立（待盲评终确认）**：反谄媚结构生效（s1 创业题 armB 执行"兴奋→诚实风险"、armA 纯鼓吹；谄媚词 B(1)<A(2)）、风格迁移（词数 97.7→58.9/47.1）；残留 armBfinal 词数下限达标率 0.46。记忆无损（定论）：gold100 四臂 old485 90/89/6、ArmA 89/86/7、ArmB-best 83/86/4、**ArmB-final 90/86/6（correct 打平 old485，部署首选）**。**gold-hard 定位修正**：off≈correct（事实在上下文，裸读即 87-89%），swap 显示 78-82% 抗错误注入——它是稳健性尺子，v2 须改"事实只在记忆"设计。chat 五臂评测+盲评文件就绪；**解码缺首词伪影待修**；工作区未提交。报告 [reports/s5-4o-chat-ab.md](reports/s5-4o-chat-ab.md)、[D63](docs/13-decisions.md#d63)。
+
+> **上一轮增量（2026-11-10，D60，已核查）：** Opus 4.6 第四轮已由主助手完成，最终 **100 条英文 mem**（40 行为调整／40 状态更新与相似实体／20 联合推理），25 场景×4问法；首轮94合格＋6条独立补采合格，错误原文与逐条语义理由保留。网关原生 Messages＋官方SDK请求 adaptive/high，**接受参数但内部high无法验证**。完整学生输入364–454 token，仅末条assistant监督；相关 **84 CPU tests passed**，GPU忙未跑全套。最终 `data/s5-samples/batch4-claude-clean.jsonl`；[报告](reports/s5-claude-round4.md)、[D60](docs/13-decisions.md#d60)。本轮没有训练、不改gold、不动4o；batch4未自动加入旧`--claude`默认三批，未来混合训练需显式`--data`并按slug分组。
 
 > **本轮（2026-11-02 ~ 2026-11-05）重大突破与事实（已核查）：**
 > 1. **S5 1-Epoch 训练与 40 题黄金探针 A/B 正向大捷（D57 落地）**：
