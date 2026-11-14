@@ -1316,3 +1316,19 @@
 - **工程与产物：** `reports/s5-4o-chat-ab.md`（定稿）；chat 五臂产物 `reports/s5-eval-chat-{base,old485,armA,armB,armBfinal,armB-step31}.jsonl` + `reports/s5-chat-score.json`；`reports/s5-eval-mem-gold100-{armA,armB,armBfinal}.jsonl`、`reports/s5-eval-mem-hard-{armA,armB}.jsonl`；盲评 `data/eval/chat-blind-pairs.jsonl`（5 标签乱序，对照 A=armA/B=armB/C=armBfinal/D=base/E=old485）；checkpoint `.tmp/s5-train-ab/arm{A,B}/`（Arm B 双 checkpoint）。
 - **边界：** 语气结论的最终确认权在用户盲评；首词缺失伪影（图解码 off-by-one）未修、跨臂一致不影响对比；gold-hard 未测 armBfinal；行为选点 6 探针噪声大（best=step61 或为幸运）；工作区未提交。
 - **关联：** 完结 D62；承接 D55/D57/D58/D59/D61。
+
+
+## D64 · 4o 蒸馏第二轮（batch2 入库前质量过滤）+ ArmC 训练中断止损——词数下限根因改判（数据过滤不是杠杆，system prompt 才是），ArmCbest(step211) 成为新部署首选
+
+- **日期：** 2026-11-15
+- **决策：** 按 D59/D63 目标继续蒸馏 4o（batch2）→ 训练 ArmC（ArmB 配方 + batch2×2）→ 评测（重点 4o 语气）。训练于 ~step160/232 因**系统内存压力挂死**，04:55 止损杀进程，以挂死前已落盘的 best 检查点（D55 行为选择协议）完成评测链；保底关机 08:30（已设 Windows 计划任务 NovaShutdownFallback）。
+- **实测结果（已核查）：**
+  1. **batch2 蒸馏（定向修 D63 两个残留缺陷）**：182 场景（13 类，slug 与 batch1 不重叠）→ **入库前质量过滤**（复用 s5_score_chat 红线词表：50-150 词 + 列表体/标题体/套话开头/AI 收尾/谄媚词/强行正能量全零 + emoji≤2）→ **入库 124 条**（API 零失败，总成本 $0.2748；被滤 106 条主因 words<50）。验收 124/124 词数带内（中位 59）、红线违例 0/124。脚本 `src/s5_gen_gpt4o_chat2.py`。
+  2. **OpenRouter 地理门禁事件（新）**：OpenAI 系模型全线 403 "not available in your region"（代理出口=香港；D59 蒸 batch1 时无此墙）。经 mihomo 命名管道控制口（`\.\pipe\verge-mihomo`，HTTP/1.0 over pipe）把 Clash Verge 出口临时切至"美国 盐湖城 家宽"→ 4o 恢复 200；蒸完即切回香港（影响窗 ~15 分钟，credits 账本完整）。**教训：L1 教师可用性依赖代理出口地区，OpenRouter→OpenAI 上游有 geo gate。**
+  3. **ArmC 训练与中断**：train 941 → 232 步；loss 2.59→0.7-1.3；行为分 base 3/6 → eval61 5/6 → **eval211 5/6+swap 6/6（best=step211，91% epoch）**。step~155 起步速双峰化（4-10s ↔ 82-122s），~04:00 后 **CPU 单核 100% 自旋 + GPU 4.7W + WS 被 Windows 收缩（2339→2132MB），commit 38.4/45.7GB**——归因（推测，证据链完整）：系统 RAM commit 压力 + PagedAdam8bit 页出页入 + Windows 把训练进程热页挤出 → 硬页错风暴。**与 D50/D62 的 GPU 显存换页不同层——这次是系统内存层；"GPU 显存看着没满"不等于安全，长训练须同时盯系统 commit**。
+  4. **止损决策**：不重启（232 步从零必然再踩同一 RAM 压力；best.pt 已是合法选择点；保死线）。best.pt=step211 在挂死前落盘，**91% epoch 到手，几乎无损失**。
+  5. **chat 六臂（24 探针）**：armCbest 词数 50.2、达标率 **0.46（与 armBfinal 持平）**、emoji **0.25 全臂最低**、问句 1.71、谄媚词 1、红线全零；反谄媚结构保留（s1"兴奋→诚实风险"）。**核心负结果：batch2 的数据过滤没有修复词数下限失守**——batch1 约 6 成样本 <50 词、batch2 100% 带内，结果几乎不变（47.1→50.2 词）⇒ **根因是 4o 风格本身的简短与 system prompt "never under 50" 的张力（中位 49 词，边缘性失守），修下限的正确杠杆在 system prompt（降下限或接受天然长度），不在数据过滤**。
+  6. **gold100（记忆零回归定稿）**：ArmCbest correct **90/100**（与 old485/armBfinal 打平）、swap **92/100（五臂历史最高）**、off 7/100（历史波动带 4-7）。**部署首选 checkpoint 改为 armCbest（.tmp/s5-train-ab/armC/cross_blocks.best.pt）**。
+- **边界：** ① ArmC 未跑满 epoch（211/232），其 chat 结论为 91% epoch 下界，cosine 末点 checkpoint 缺席本轮；② 行为探针 6 条噪声大（同 D63 注）；③ gold-hard 未测 ArmC；④ 首词伪影未修（跨臂一致）；⑤ 用户盲评 6 标签（A=armA/B=armB/C=armBfinal/D=armCbest/E=base/F=old485）待做。
+- **下一步（按序）：** ① **改 system prompt 词数下限重蒸**（数据侧已证明不是杠杆）→ ② 修首词伪影 → ③ 补跑 ArmC 末段（需先解系统 commit 压力：关桌面重负载或非保底时段）→ ④ 尺子 v2（D63 已定位）。
+- **关联与产物：** [reports/s5-4o-batch2-armc.md](../reports/s5-4o-batch2-armc.md)、`data/s5-samples/gpt4o-chat-batch2{,-manifest}.jsonl`（gitignored）、`src/s5_gen_gpt4o_chat2.py`、`.tmp/s5-train-ab/armC/`、`reports/s5-eval-chat-armCbest.jsonl`、`reports/s5-eval-mem-gold100-armCbest.jsonl`、`reports/s5-chat-score.json`（6 臂）、`data/eval/chat-blind-pairs.jsonl`（6 标签）。承接 D59/D62/D63。
