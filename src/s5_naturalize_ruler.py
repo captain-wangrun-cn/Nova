@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import sys
@@ -29,8 +30,8 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 import s5_ruler_hard_seeds as seeds  # noqa: E402
 
-KEY_PATH = REPO / ".secrets/<local-secret-key>"
-BASE_URL = "http://<private-relay-host>/v1/chat/completions"
+KEY_PATH = pathlib.Path(os.environ.get("NOVA_API_KEY_FILE", str(REPO / ".secrets/api.key")))
+BASE_URL = os.environ.get("NOVA_API_CHAT_URL", "https://api.example.com/v1/chat/completions")
 MODEL = "claude-opus-5-5-high"
 DEFAULT_IN = REPO / "data/s5-samples/memory-probes-hard-specs.jsonl"
 DEFAULT_OUT = REPO / "data/s5-samples/memory-probes-hard-natural.jsonl"

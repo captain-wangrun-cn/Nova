@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
@@ -19,9 +20,9 @@ from typing import Any
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-DEFAULT_BASE_URL = "http://<private-relay-host>"
+DEFAULT_BASE_URL = os.environ.get("NOVA_API_BASE_URL", "https://api.example.com")
 DEFAULT_MODEL = "claude-opus-4-6-thinking"
-DEFAULT_KEY_PATH = REPO / ".secrets/<local-secret-key>"
+DEFAULT_KEY_PATH = pathlib.Path(os.environ.get("NOVA_API_KEY_FILE", str(REPO / ".secrets/api.key")))
 DEFAULT_OUT = REPO / "data/s5-samples/batch4-claude-raw.jsonl"
 DEFAULT_REASONING = REPO / "data/s5-samples/batch4-claude-reasoning.jsonl"
 DEFAULT_LEDGER = REPO / "data/s5-samples/batch4-claude-requests.jsonl"

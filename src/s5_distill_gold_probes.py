@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -17,8 +18,8 @@ import time
 import httpx
 
 REPO = Path(__file__).resolve().parents[1]
-KEY_PATH = REPO / ".secrets/<local-secret-key>"
-DEFAULT_BASE_URL = "http://<private-relay-host>/v1/chat/completions"
+KEY_PATH = Path(os.environ.get("NOVA_API_KEY_FILE", "")) if os.environ.get("NOVA_API_KEY_FILE") else REPO / ".secrets/api.key"
+DEFAULT_BASE_URL = os.environ.get("NOVA_API_CHAT_URL", "https://api.example.com/v1/chat/completions")
 DEFAULT_MODEL = "claude-opus-5-5-high"
 DEFAULT_OUT = REPO / "data/s5-samples/memory-probes-claude-gold-batch3.jsonl"
 DEFAULT_REASONING_OUT = REPO / "data/s5-samples/memory-probes-claude-gold-batch3-reasoning.jsonl"

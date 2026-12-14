@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -52,9 +53,9 @@ try:
 except ImportError:  # pragma: no cover
     TOOL_CASES_V3 = None  # type: ignore[assignment]
 
-DEFAULT_BASE_URL = "http://<private-relay-host>"
+DEFAULT_BASE_URL = os.environ.get("NOVA_API_BASE_URL", "https://api.example.com")
 DEFAULT_MODEL = "claude-opus-4-6-thinking"
-DEFAULT_KEY_PATH = REPO / ".secrets/<local-secret-key>"
+DEFAULT_KEY_PATH = pathlib.Path(os.environ.get("NOVA_API_KEY_FILE", str(REPO / ".secrets/api.key")))
 DEFAULT_OUT = REPO / "data/s5-samples/batch200-claude-raw.jsonl"
 DEFAULT_REASONING_OUT = REPO / "data/s5-samples/batch200-claude-reasoning.jsonl"
 # 第二轮：长历史 mem + 工具调用（RP 不再加）

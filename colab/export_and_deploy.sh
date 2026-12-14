@@ -35,7 +35,7 @@ llama-server \
   --port 8000
 
 # ==============================================================================
-# 3. （可选）反向隧道连回深圳 Docker SillyTavern（仅在需要远程接入时开启）
+# 3. （可选）反向隧道连回远程 Docker SillyTavern（仅在需要远程接入时开启）
 # ==============================================================================
-# ssh -N -R 18000:127.0.0.1:8000 <user>@<remote-node>
+# ssh -N -R 18000:127.0.0.1:8000 "${NOVA_REMOTE_HOST:?请先设置 NOVA_REMOTE_HOST，如 user@your-host}"
 # SillyTavern Chat Completion -> Custom (OpenAI-compatible) -> http://127.0.0.1:18000/v1

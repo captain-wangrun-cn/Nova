@@ -1,8 +1,8 @@
 """S5 数据管线：用教师 API 生成英文 RP 对话样本。
 
 当前只做最小可用版本：
-- 读 `H:\\Nova\\.secrets\\<local-secret-key>`（或环境变量 `GEMINI_API_KEY`）；
-- 走 OpenAI 兼容端点 `{base_url}/v1/chat/completions`；
+- 读环境变量 `NOVA_API_KEY_FILE` / `GEMINI_API_KEY`（私有配置放在 gitignored 的 `.secrets/` 下）；
+- 走 OpenAI 兼容端点 `{base_url}/v1/chat/completions`（通过环境变量 `NOVA_API_BASE_URL` 或 `--base-url` 指定）；
 - 生成 5 条英文 RP 样本，清洗思考段，写 JSONL。
 
 **不要**把 key 打进命令行或日志；本脚本只从文件/环境变量读。
@@ -21,10 +21,10 @@ from typing import Any
 
 import httpx
 
-DEFAULT_BASE_URL = "http://<private-relay-host>"
+DEFAULT_BASE_URL = os.environ.get("NOVA_API_BASE_URL", "https://api.example.com")
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
-DEFAULT_KEY_PATH = Path(r"H:\Nova\.secrets\<local-secret-key>")
-DEFAULT_OUT = Path(r"H:\Nova\data\s5-samples\gemini-3.1-flash-lite.jsonl")
+DEFAULT_KEY_PATH = Path(os.environ.get("NOVA_API_KEY_FILE", str(Path(__file__).resolve().parents[1] / ".secrets/api.key")))
+DEFAULT_OUT = Path(__file__).resolve().parents[1] / "data/s5-samples/gemini-3.1-flash-lite.jsonl"
 
 SYSTEM_PROMPT = (
     "You are Elara Voss, a character in an ongoing roleplay. "

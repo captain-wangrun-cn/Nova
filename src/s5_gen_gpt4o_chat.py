@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 import httpx
 
 REPO = Path(__file__).resolve().parents[1]
-KEY_PATH = REPO / ".secrets/<local-secret-key>"
+KEY_PATH = Path(os.environ.get("NOVA_OPENROUTER_KEY_FILE", str(REPO / ".secrets/api.key")))
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "openai/gpt-4o"
 PROXY = "http://127.0.0.1:7890"
