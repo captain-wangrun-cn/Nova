@@ -41,36 +41,6 @@ os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(ROOT / ".tmp" / "inductor-c
 import torch  # noqa: E402
 
 
-# ---- 采样（图外，不改变图）----
-
-
-def sample_next(logits: torch.Tensor, args, seen_mask: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
-    """从 `logits [1, vocab]` 采一个 token，返回 `[1, 1]` long。
-
-    ⚠️ **只在 top-k 的 K 个候选上做 top-p / 采样**，不对 15 万词的完整分布排序 ——
-    `torch.topk` 已经是降序，省掉一次 `sort`，也省掉 `zeros_like` + `scatter` 两次全词表写。
-    """
-    if args.temperature <= 0.0:
-        return logits.argmax(dim=-1, keepdim=True)
-
-    logits = logits.float()
-    if args.repetition_penalty != 1.0:
-        pen = torch.where(logits < 0, logits * args.repetition_penalty, logits / args.repetition_penalty)
-        logits = torch.where(seen_mask, pen, logits)
-
-    k = args.top_k if args.top_k > 0 else 64
-    vals, idx = torch.topk(logits, min(k, logits.shape[-1]), dim=-1)  # 降序
-
-    probs = torch.softmax(vals / args.temperature, dim=-1)
-    if args.top_p < 1.0:
-        drop = (probs.cumsum(dim=-1) - probs) > args.top_p
-        probs = probs.masked_fill(drop, 0.0)
-    probs = probs / probs.sum(dim=-1, keepdim=True)
-
-    pick = torch.multinomial(probs, num_samples=1, generator=gen)
-    return idx.gather(-1, pick)
-
-
 # ---- 对话历史 ----
 
 
@@ -131,6 +101,7 @@ def main() -> None:
 
     from nova.decode import GraphDecoder
     from nova.loader import DEFAULT_REPO, build_nova, enable_lm_head_4bit, load_hf_base
+    from nova.stream import SamplingConfig, iter_graph_generate
     from transformers import AutoTokenizer
 
     print(f"加载 tokenizer（{DEFAULT_REPO}）...")
@@ -173,7 +144,13 @@ def main() -> None:
         system_text = pathlib.Path(args.system_file).read_text(encoding="utf-8").strip()
     base = [{"role": "system", "content": system_text}] if system_text else []
     messages = list(base)
-    captured = False
+    sampling = SamplingConfig(
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        repetition_penalty=args.repetition_penalty,
+        seed=args.seed,
+    )
 
     print()
     print("=" * 62)
@@ -208,12 +185,11 @@ def main() -> None:
         messages.append({"role": "user", "content": user})
         ids, messages = fit_history(tok, messages, args.max_len, args.max_new)
 
+        t_prefill_box = [0.0]
         t0 = time.perf_counter()
-        dec.prefill(ids)
-        if not captured:
-            dec.capture()
-            captured = True
-        t_prefill = time.perf_counter() - t0
+
+        def _mark_prefill():
+            t_prefill_box[0] = time.perf_counter() - t0
 
         print("\nNova > ", end="", flush=True)
         vocab = int(nova.model.embed_tokens.weight.shape[0])
@@ -221,29 +197,30 @@ def main() -> None:
         seen_mask.index_fill_(0, ids[0], True)
         gen_ids: list[int] = []
         text_printed = 0
-        n_pos = ids.shape[1]
-        n_gen = 0
         t_gen0 = time.perf_counter()
 
-        with torch.inference_mode():
-            while n_gen < args.max_new and n_pos < args.max_len:
-                logits = dec.step()
-                nxt = sample_next(logits[:, -1, :], args, seen_mask, gen)
-                tok_id = int(nxt.item())
-                if tok_id in stop_ids:
-                    break
-                dec.input_ids.copy_(nxt)
-                seen_mask[tok_id] = True
-                gen_ids.append(tok_id)
-                n_gen += 1
-                n_pos += 1
-                # 整段重解码、只打印新增后缀 —— 逐 token 解码会踩到半个 UTF-8 字节
-                text = tok.decode(gen_ids, skip_special_tokens=True)
-                if len(text) > text_printed:
-                    print(text[text_printed:], end="", flush=True)
-                    text_printed = len(text)
+        for tok_id in iter_graph_generate(
+            dec,
+            ids,
+            stop_ids=stop_ids,
+            max_new=args.max_new,
+            sampling=sampling,
+            seen_mask=seen_mask,
+            generator=gen,
+            on_prefill_done=_mark_prefill,
+        ):
+            if len(gen_ids) == 0:
+                t_gen0 = time.perf_counter()
+            gen_ids.append(tok_id)
+            # 整段重解码、只打印新增后缀 —— 逐 token 解码会踩到半个 UTF-8 字节
+            text = tok.decode(gen_ids, skip_special_tokens=True)
+            if len(text) > text_printed:
+                print(text[text_printed:], end="", flush=True)
+                text_printed = len(text)
 
+        t_prefill = t_prefill_box[0]
         t_gen = time.perf_counter() - t_gen0
+        n_gen = len(gen_ids)
         print()
         if n_gen:
             print(f"  [prefill {ids.shape[1]} token / {t_prefill * 1000:.0f} ms"
