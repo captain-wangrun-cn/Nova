@@ -13,7 +13,7 @@
 | 实际调用 | `POST /v1/chat/completions`（OpenAI 兼容） |
 | 模型 | `gemini-3.1-flash-lite` |
 | 原生端点（未用） | `/v1beta/models/gemini-3.1-flash-lite:generateContent` |
-| key | `H:\Nova\.secrets\<local-secret-key>`（`.gitignore` 已挡） |
+| key | `<local-secret-key>`（`.gitignore` 已挡） |
 | 采样 | `temperature=0.8`、`top_p=0.9`、`max_tokens=512`、`stream=false` |
 
 复现：

@@ -110,8 +110,9 @@ type(scope): msg
    nvidia-smi --query-gpu=utilization.gpu,memory.used,clocks.sm --format=csv,noheader
    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
    ```
-5. 不提交 `.venv/` `.hf-cache/` `.pip-cache/` `.tmp/` `__pycache__/`（见 `.gitignore`）。
-6. 碰硬约束（D06/D07/D09/D13/D14/D17/D18）的改动必须带 `Dxx` 引用。
+5. 不提交 `.venv/` `.hf-cache/` `.pip-cache/` `.tmp/` `__pycache__/` `.secrets/` `data/` 原始数据（见 `.gitignore`）。
+6. **公私分离红线（严格执行）**：本仓库为 **public** 仓库，任何提交到 git 的代码、文档、报告与 `HANDOFF.md` 中**严禁写入**：① 私用 API 网关/中转/SSH 域名；② 我们指定的具体云算力平台接口、镜像 ID、实例 ID 与账号余额；③ 具体密钥文件名（如 `.secrets/xxx.key`）与密钥内容。上述私有信息一律只记录在本地 gitignored 的 `.secrets/API_INDEX.md` 与 `.secrets/*.key`；公开脚本统一从环境变量或命令行参数读取。
+7. 碰硬约束（D06/D07/D09/D13/D14/D17/D18）的改动必须带 `Dxx` 引用。
 
 **示例：**
 

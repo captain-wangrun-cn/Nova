@@ -1,7 +1,7 @@
 # HANDOFF.md · 交接与执行顺序
 
 > 面向**新会话的 agent**。先读 [AGENTS.md](AGENTS.md)（规则 + 环境事实），再看本文件（北极星方向 + 现在做什么）。
-> 更新于 **2026-12-14 15:15**（**D74 已提交推送至 `origin/main`**，`pytest tests -q` **`219 passed`**；按需云算力平台双账号确认 **`instances=0`**，备用号余额 **`¥5.5506`**；**中文底盘 v2 44 MB 融合 GGUF LoRA 已可直接上酒馆**，**D71 睡眠巩固已打穿空上下文 0→1**；4B 早期 `src/nova/` 架构正式定性为只读归档，新主线全押 `Qwen4-35B + llama-server + D71`）。
+> 更新于 **2026-12-14 16:20**（**D74 已落盘并完成公私隔离**，`pytest tests -q` **`219 passed`**；云端实例均已销毁确认零计费；**中文底盘 v2 44 MB 融合 GGUF LoRA 已可直接上酒馆**，**D71 睡眠巩固已打穿空上下文 0→1**；4B 早期 `src/nova/` 架构定性为只读归档；所有私用 API 域名、指定算力平台与密钥均统一收口在本地 gitignored 的 `.secrets/API_INDEX.md`）。
 
 ---
 
@@ -9,12 +9,12 @@
 
 | 维度 | 当前已核查状态 |
 |---|---|
-| **代码与仓库** | 分支 `main` 已同步至 `origin/main`（最新提交含 D65–D74 全部脚本与两轮实测报告），全量 `pytest tests -q` **`219 passed`**，`.secrets/` 与 `data/` 原始数据严格隔离未入库 |
-| **云端算力与余额** | 按需云算力平台双账号均为 **`instances=0`**（零计费）；旧主号 `¥0.0002`、备用号（`.secrets/<local-cloud-key>`）余额 **`¥5.5506`**（已核查在售最便宜性价比机为 `RTX 4090 D 24G` ¥1.99/时，`4090 D 48G` ¥3.29/时） |
+| **代码与仓库** | 分支 `main` 与 `origin/main` 同步，全量 `pytest tests -q` **`219 passed`**；已完成全库公私隔离（私有域名/指定平台/密钥/原始数据严格只存于本地 `.secrets/` 与 `data/`） |
+| **云端算力与私有配置** | 全部云端实例已销毁（`instances=0`，零计费）；所有指定算力平台、API 接口规范、余额与密钥路径请只查阅本地 gitignored 的 `.secrets/API_INDEX.md` |
 | **已落盘成品 LoRA**（`data/glm54-distill/verify_run2/`，gitignored） | ① **中文主力底盘 v2**：`base_v2_lora_gguf/nova_f16_fused.gguf`（44 MB，`logic30` 完答 `30/30` 提速 `2.56x`、抽审 `29/30` 全对、`scheme1_val` 漏 `</think>` `10/16→0/16`、`eval_loss=1.460`）；<br>② **D71 睡眠巩固 v1 / v2**：`sleep_v1_lora_gguf/nova_f16_fused.gguf` & `sleep_v2_lora_gguf/nova_f16_fused.gguf`（54 MB，含 `shared_expert` MLP，空上下文通用 `10/10`、抗噪 `5/5`、事实内生召回 ~45%） |
 | **未训练的隔离弹药** | `data/glm54-distill/wave2/sec_01..03_out.jsonl`（90 条白盒网安/防御/CTF，严格与酒馆底盘隔离，按需 2 分钟单训 `sec_lora`） |
 | **历史 4B 架构定位** | `src/nova/` + `src/server.py`（< 300 KB）**保留作只读历史档案与低成本结构沙盒，不再投入新开发、不向 35B 硬搬**；35B 推理/KV 量化/前缀缓存/多 LoRA 全面复用 `llama.cpp`（`llama-server`），后续只写轻量启停与睡眠自动化胶水脚本 |
-| **180K–220K 硬件口径** | **已核查架构公式**：`Qwen4-35B-A3B` 仅 `10/40` 层全注意力（`kv_dim=512`），30 层恒定 DeltaNet；`-np 1` 下 **180K KV 仅 ~1.9 GB (`Q8_0`) / ~3.5 GB (`FP16`)，220K KV 仅 ~2.3 GB (`Q8_0`) / ~4.3 GB (`FP16`)**。<br>选卡：`32G`（5090）全显存甜点、`48G`（4090 D 48G ¥3.29/时 / 魔改 4090 48G）最稳、`24G`（4090 D ¥1.99/时）用 `UD-IQ4_XS` 略溢 2–3 GB（可换 `UD-Q3_K_XL` 全显存或 `--fit on` 少量内存溢出） |
+| **180K–220K 硬件口径** | **已核查架构公式**：`Qwen4-35B-A3B` 仅 `10/40` 层全注意力（`kv_dim=512`），30 层恒定 DeltaNet；`-np 1` 下 **180K KV 仅 ~1.9 GB (`Q8_0`) / ~3.5 GB (`FP16`)，220K KV 仅 ~2.3 GB (`Q8_0`) / ~4.3 GB (`FP16`)**。<br>选卡：`32G`（RTX 5090）全显存甜点、`48G`（4090 48G / A6000）最稳、`24G`（RTX 4090 / 4090 D）跑 `UD-IQ4_XS` 略溢 2–3 GB（可换 `UD-Q3_K_XL` 全显存或 `--fit on` 少量内存溢出） |
 
 ### ⚠️ 4 个必须实机验证的待测坑（严禁未经实测拍胸脯）
 1. **180K–220K 满上下文实机压测（待实测）**：真实总显存（含 DeltaNet 中间激活 + FlashAttention 缓冲）、200K 首字 prefill 耗时，以及仅在 `≤3K` 样本上训过的 `base_v2` LoRA 塞进 180K 长剧情后会不会吃书/掉智商。
@@ -54,8 +54,8 @@
   - **四步筛选**：① 硬规则初筛（stop/白名单/去复读拒答）→ ② **抓重生成（Swipe）废稿丢弃、留被采纳且续聊的隐式好评** → ③ 去奇葩私有预设/状态栏 + 分题材限额 → ④ 便宜裁判掐尖 + `<think>` 归一化 + 人工抽检 20–50 条。
 
 ### 5. 下一步执行入口（按 2026-12-14 D74 收官后最新优先级排序）
-- **优先 1（验真机手感 + 扫雷，预计 ~¥1.0–1.5）**：租 `4090 D 48G`（¥3.29/时，20–30 分钟）一口气实测 ① `base_v2` 拉满 **180K–220K** 上下文显存/首字/防吃书；② **`base_v2` + `sleep_v2` 双 LoRA 叠加**干扰检测；③ 映射出 OpenAI 接口给用户**酒馆亲聊 10 分钟**验收真实体感（顺手可多花 2 分钟单训隔离的 90 条 `sec_lora`）。
-- **优先 2（冲 Nova 独门绝活，预计 ~¥0.6）**：本地重构 D71 睡眠巩固 v3 数据（**正向锚定去白熊反转 + 100% 全槽位均衡回放 + 防实体串台**），上 4090 D 用 `shared_expert r=32` 复测 `sleep30 + sleep_v2_20`，目标把空上下文事实召回从 ~45% 推向 **85%+**。
+- **优先 1（验真机手感 + 扫雷）**：租一张 `48G` 云卡（20–30 分钟）一口气实测 ① `base_v2` 拉满 **180K–220K** 上下文显存/首字/防吃书；② **`base_v2` + `sleep_v2` 双 LoRA 叠加**干扰检测；③ 映射出 OpenAI 接口给用户**酒馆亲聊 10 分钟**验收真实体感（顺手可多花 2 分钟单训隔离的 90 条 `sec_lora`）。
+- **优先 2（冲 Nova 独门绝活）**：本地重构 D71 睡眠巩固 v3 数据（**正向锚定去白熊反转 + 100% 全槽位均衡回放 + 防实体串台**），上云端 24G 卡用 `shared_expert r=32` 复测 `sleep30 + sleep_v2_20`，目标把空上下文事实召回从 ~45% 推向 **85%+**。
 - **并行支线（体验与数据源工程化）**：① 固化云端私有镜像/持久盘 + 写几十行“一键开酒馆/聊完销毁”启停脚本；② 落地熟人中转站「共享优惠分组」脱敏采集开关（见 [docs/17-relay-collection-spec.md](docs/17-relay-collection-spec.md)）；③ 待睡眠巩固 v3 过关后，编写轻量“睡前筛选 + 一键做梦 + 回滚”自动化管家脚本。
 
 ---
@@ -146,7 +146,7 @@
 >    - 实测证明：旧小说数据裁剪出的 110 条因果度太差（无提问/旁白续写，`off` 与 `correct` 均在 25% 摇摆）；
 >    - 唯有带明确 `question`、同形实体对立的黄金探针（40 题下 80% 命中）是唯一有效的因果试金石。
 > 3. **API 教师切换为 Opus 5.5 准备就绪**：
->    - 网关 `http://<private-relay-host>`（Key: `.secrets/<local-secret-key>`）成功调通 `claude-opus-5-5-high`（支持 thinking 思考段独立剥离），首条探针已落盘；
+>    - 网关 `http://<private-relay-host>`（Key: `<local-secret-key>`）成功调通 `claude-opus-5-5-high`（支持 thinking 思考段独立剥离），首条探针已落盘；
 >    - 批量蒸馏脚本 `src/s5_distill_gold_probes.py` 已落地，支持批量扩充黄金探针至 100~150 组。
 >    详见报告 [reports/s5-epochs1-gold-ab.md](reports/s5-epochs1-gold-ab.md) 与决策 [D57](docs/13-decisions.md#d57)。
 > 4. **100 题黄金探针 A/B 终测（D58）——D57 被证实且被低估**：
@@ -166,7 +166,7 @@
 | 决策 | ✅ **72 条（D01–D72）**（`docs/13-decisions.md`）；S0–S5（D01–D65）已在 4B 上完成；D66 转向 `Qwen4-35B-A3B` 单通路；D67 完成 24GB 4090 D 提速与 GGUF LoRA 离线导出验证；D68–D69 拍板中文「酒馆逻辑感+说人话」与“自适应 `<think>`”；**D70 重定锚北极星目标（185k 上云 Serverless / 轻场景本地）+ D71 选定「清醒对话 + 睡眠巩固」+ D72 定案「干净出厂标准版 + 熟人中转站自愿共享三层脱敏与四步筛选」** |
 | 教师选型 | ✅ **D24/D59/D69/D72 统合**：熟人中转站自愿共享池承接真实多模型流量（Gemini/Claude/DeepSeek/4o/Kimi 等），自有 API 额度集中用于便宜裁判掐尖 + `<think>` 归一化 + 轻助手补漏 |
 | 代码 | ✅ **S0-S5 + 酒馆 API + 35B LoRA 训练/打包管线（均工作区未提交）**：`src/nova/stream.py`、`src/server.py`、`src/chat.py`、`tests/test_server.py`；**新增 `src/pack_colab_data.py`、`data/eval/markdown-rp-probes.jsonl`、`colab/`（`train_qwen4_35b_gguf_lora.py` / `eval_qwen4_35b_lora.py` / `export_and_deploy.sh` / `README_COLAB.md`）、`tests/test_colab_pack.py`、`reports/qwen4-35b-gguf-lora-feasibility.md`** |
-| 环境 | ✅ 本地 4060 8GB（torch 2.6.0+cu124 + Qwen3-VL-4B 已缓存 `.hf-cache`）；**云端验证完结：按需云算力平台 RTX 4090 D 24GB（无活跃实例，余额 `¥2.16`，Key 存于 `.secrets/<local-cloud-key>` gitignored）** |
+| 环境 | ✅ 本地 4060 8GB（torch 2.6.0+cu124 + Qwen3-VL-4B 已缓存 `.hf-cache`）；**云端验证完结：按需云算力平台 RTX 4090 D 24GB（无活跃实例，余额 `¥2.16`，Key 存于 `<local-cloud-key>` gitignored）** |
 | 代码托管 | ✅ **<https://github.com/captain-wangrun-cn/Nova>**（**public**，默认分支 `main`）。提交规范见 [AGENTS.md](AGENTS.md) 第六节 |
 | 下一步 | **待用户从顶部「🧭 北极星方向（D70–D72）」选先手：**① **线 0（数据源）**：给熟人中转站搭「共享优惠分组」去身份化采集 + 硬规则脱敏开关；② **顺序 A（稳扎底盘）**：先出 20 条中文出厂标准样张验收 → 放量 300–500 条训出厂版 → 云端 185k 实聊 → 跑“第一觉”睡眠巩固；③ **顺序 B（先证奇招）**：用按需云算力平台余量 `¥2.16` 先跑极简“第一觉”空上下文睡眠巩固概念验证。（另可选先拆分提交 D65 与 D66–D72 工作区改动） |
 
@@ -880,7 +880,7 @@ $env:HF_HUB_OFFLINE='1'; $env:TRITON_CACHE_DIR=$env:TMP+'\triton-cache'; $env:TO
 ---
 
 > **进度（2026-10-10 会话 · S5 Claude 200 条蒸馏 D50）：** 用户 Claude 订阅即将到期，
-> 改为**优先抢采只有 Claude 能干的部分**。**换 key2 分组（`H:\Nova\.secrets\<local-secret-key>`）后
+> 改为**优先抢采只有 Claude 能干的部分**。**换 key2 分组（`<local-secret-key>`）后
 > `reasoning_content` 有内容了** —— key1 那组**永远是空字符串**（非流式、流式都试过），
 > key1 的 Claude 会话中途全部 503；key2 的 `claude-opus-4-8` 3/3 稳定。
 > 只用一个教师 **`claude-opus-4-6-thinking`**，生成 **200 条** = RP 160（20 场景 × 8 变体，

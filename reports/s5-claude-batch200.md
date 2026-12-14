@@ -27,7 +27,7 @@ D24 `docs/08-data.md:436` 给「记忆写入 / 读取」的第一顺位就是 **
 | 项 | 值 |
 |---|---|
 | 模型 | **`claude-opus-4-6-thinking`**（唯一教师） |
-| 分组 | **key2**（`H:\Nova\.secrets\<local-secret-key>`） |
+| 分组 | **key2**（`<local-secret-key>`） |
 | 端点 | `http://<private-relay-host>/v1/chat/completions` |
 | 数量 | **200** = 160 RP（20 场景 × 8 变体）+ 40 记忆读写（10 种子 × 2 问法 × 2 温度） |
 | 思考参数 | `thinking={"type":"enabled","budget_tokens":8000}` |
@@ -41,7 +41,7 @@ D24 `docs/08-data.md:436` 给「记忆写入 / 读取」的第一顺位就是 **
 
 ### 2.1 key1 / key2 的差别（已核查）
 
-| | key1（`<local-secret-key>`） | key2（`<local-secret-key>`） |
+| | key1（`<relay-key-1>`） | key2（`<relay-key-2>`） |
 |---|---|---|
 | 模型数 | 27 | 20 |
 | Claude | 只有 `antigravity/*`，**会话中途全部 503** | `claude-opus-4-8` / `claude-opus-4-6-thinking` / `claude-sonnet-4-6`，**3/3 稳定** |

@@ -1188,7 +1188,7 @@
   2. 反模板质检：感叹词开头 52/48 近对半（样张阶段曾 7/10 模式化，加"开头多样化"红线后显著改善）；AI 味禁词 0 命中、列表体 0、emoji≤2 全合规；
   3. 词长中位 60 词（目标 50–150），22 条 <50 词——4o 不严格守词数下限，判定为自然短消息保留；
   4. **反谄媚压轴样张通过**（辞职开奶茶店档）：接住兴奋 + 诚实风险提示 + 务实追问，没有把欠考虑的计划捧成天才主意。
-- **工程与产物：** `src/s5_gen_gpt4o_chat.py`（usage.cost 逐条记账 + `--budget` 熔断 + slug 断点续跑 + 代理失败即停不裸连）；key 在 `.secrets/<local-secret-key>`（不进 git）；数据 `data/s5-samples/gpt4o-chat-sample10.jsonl` 与 `gpt4o-chat-batch1.jsonl`（含 manifest 逐条账本；data/ 按惯例不入库）。
+- **工程与产物：** `src/s5_gen_gpt4o_chat.py`（usage.cost 逐条记账 + `--budget` 熔断 + slug 断点续跑 + 代理失败即停不裸连）；key 在 `<local-secret-key>`（不进 git）；数据 `data/s5-samples/gpt4o-chat-sample10.jsonl` 与 `gpt4o-chat-batch1.jsonl`（含 manifest 逐条账本；data/ 按惯例不入库）。
 - **训练侧钩子：** chat 类别 110 条 vs 现有语料 485 条，训练时可用**过采样**把 4o 风味配比拉到 20–30% 而不加 API 成本；风格存在感由下一轮训练的 A/B 听感验收。
 - **关联：** 扩充 D24（新决策，非翻案）；承接 D58"尺子饱和后先扩数据面"；Gemini 3.8 的 L1 放量仍按 D24 执行，后续与 chat 类别合并进训练入口。
 
