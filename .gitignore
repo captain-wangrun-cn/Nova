@@ -13,6 +13,7 @@ models/*
 data/*
 !data/eval/
 !data/.gitkeep
+colab/data/
 
 # 产物：报告入库，原始输出与权重不入库
 reports/*.jsonl
